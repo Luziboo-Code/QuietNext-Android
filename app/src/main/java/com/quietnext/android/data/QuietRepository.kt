@@ -27,6 +27,12 @@ data class DailyCard(
     val paragraph: String? = null,
 )
 
+internal fun shouldRunInitialSeed(
+    alreadySeeded: Boolean,
+    hasExistingData: Boolean,
+    welcomeSeen: Boolean,
+): Boolean = !alreadySeeded && !hasExistingData && !welcomeSeen
+
 class QuietRepository(
     private val context: Context,
     val database: AppDatabase,
@@ -74,7 +80,18 @@ class QuietRepository(
     // ---------------------------------------------------------------------
 
     suspend fun seedIfNeeded() = withContext(Dispatchers.IO) {
-        if (documentDao.countActive() > 0 || folderDao.getAll().isNotEmpty()) return@withContext
+        val settings = settingsStore.settings.value
+        if (settings.initialSeedDone) return@withContext
+        val hasExistingData =
+            folderDao.getAll().isNotEmpty() ||
+                documentDao.getActive().isNotEmpty() ||
+                documentDao.getTrash().isNotEmpty() ||
+                templateDao.getAll().isNotEmpty() ||
+                eventDao.getAll().isNotEmpty()
+        if (!shouldRunInitialSeed(settings.initialSeedDone, hasExistingData, settings.welcomeSeen)) {
+            settingsStore.update { it.copy(initialSeedDone = true) }
+            return@withContext
+        }
         val timestamp = now()
         val writingFolder = FolderEntity("folder_writing", "写作与格式", null, 0, timestamp, timestamp)
         val exampleFolder = FolderEntity("folder_examples", "示例", null, 1, timestamp, timestamp)
@@ -179,6 +196,7 @@ class QuietRepository(
             templateDao.upsertAll(templates)
             if (eventDao.getAll().isEmpty()) eventDao.upsert(sampleEvent)
         }
+        settingsStore.update { it.copy(initialSeedDone = true) }
     }
 
     private fun seedTableModel(): MultiTableModel {

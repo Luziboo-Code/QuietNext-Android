@@ -33,6 +33,7 @@ data class AppSettings(
     val syncLastAt: Long = 0L,
     val welcomeSeen: Boolean = false,
     val lastExportAt: Long = 0L,
+    val initialSeedDone: Boolean = false,
 ) {
     companion object {
         val DEFAULT_QUOTES = listOf(
@@ -84,6 +85,7 @@ class SettingsStore(private val context: Context) {
             syncLastAt = prefs.getLong("syncLastAt", defaults.syncLastAt),
             welcomeSeen = prefs.getBoolean("welcomeSeen", defaults.welcomeSeen),
             lastExportAt = prefs.getLong("lastExportAt", defaults.lastExportAt),
+            initialSeedDone = prefs.getBoolean("initialSeedDone", defaults.initialSeedDone),
         )
     }
 
@@ -115,6 +117,7 @@ class SettingsStore(private val context: Context) {
             .putLong("syncLastAt", value.syncLastAt)
             .putBoolean("welcomeSeen", value.welcomeSeen)
             .putLong("lastExportAt", value.lastExportAt)
+            .putBoolean("initialSeedDone", value.initialSeedDone)
             .apply()
     }
 

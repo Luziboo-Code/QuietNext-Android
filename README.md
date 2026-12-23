@@ -3,7 +3,7 @@
 本地优先、离线可用的 Android 多维笔记与知识库，参照 QuietNext Windows 版的功能与视觉设计实现。
 
 - **应用 ID**：`com.quietnext.android`
-- **版本**：1.0.0
+- **版本**：1.0.1
 - **最低系统**：Android 8.0（API 26）；`compileSdk/targetSdk = 35`
 - **技术栈**：Kotlin、Jetpack Compose、Material 3、Room、Navigation Compose、Coil
 
@@ -46,7 +46,7 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 
 - Debug：`app/build/outputs/apk/debug/app-debug.apk`
 - Release：`app/build/outputs/apk/release/app-release.apk`
-- 已复制发布包：`dist/QuietNext-Android-1.0.0-release.apk`
+- 已复制发布包：`dist/QuietNext-Android-1.0.1-release.apk`
 
 Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `quietnext`），凭据保存在 `keystore.properties`；两者均不会提交到 Git，请妥善保存，后续更新必须使用同一密钥签名。
 
@@ -54,7 +54,7 @@ Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `q
 
 ```powershell
 adb devices -l
-adb install -r 'dist\QuietNext-Android-1.0.0-release.apk'
+adb install -r 'dist\QuietNext-Android-1.0.1-release.apk'
 adb shell am start -n com.quietnext.android/com.quietnext.android.MainActivity
 ```
 
