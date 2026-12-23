@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class SyncState(
@@ -62,7 +64,7 @@ class SyncCoordinator(
                     message = when {
                         timedOut -> "同步超时，请检查网络与云端配置"
                         failure is RemoteBackupMissingException -> failure.message ?: "云端还没有 Windows 同步目录"
-                        failure != null -> "同步失败：${failure.message ?: "未知错误"}"
+                        failure != null -> "同步失败：${syncFailureText(failure)}"
                         else -> report?.message
                     },
                     failed = failure != null,
@@ -95,6 +97,15 @@ class SyncCoordinator(
     companion object {
         const val AUTO_SYNC_INTERVAL = 5 * 60 * 1000L
         private const val AUTO_SYNC_CHECK_INTERVAL = 10_000L
-        private const val SYNC_TIMEOUT_MS = 5 * 60 * 1000L
+        private const val SYNC_TIMEOUT_MS = 30 * 60 * 1000L
+    }
+}
+
+private fun syncFailureText(failure: Throwable): String {
+    val raw = failure.message?.takeIf { it.isNotBlank() }
+    return when {
+        failure is SocketTimeoutException -> "网络超时，请检查网络或云端服务"
+        failure is IOException -> "网络连接中断（${raw ?: failure.javaClass.simpleName}），请检查网络后重试"
+        else -> raw ?: "未知错误"
     }
 }

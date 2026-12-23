@@ -1,6 +1,8 @@
 package com.quietnext.android.data
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class RemoteStorageTest {
@@ -48,5 +50,63 @@ class RemoteStorageTest {
         val target = s3TargetForKey("https://s3.cn-north-1.amazonaws.com.cn", "my-bucket", "quietnext/quietnext-backup.zip")
         assertEquals("https://my-bucket.s3.cn-north-1.amazonaws.com.cn/quietnext/quietnext-backup.zip", target.url)
         assertEquals("my-bucket.s3.cn-north-1.amazonaws.com.cn", target.host)
+    }
+
+    @Test
+    fun manifestSignatureIsStableAndDetectsContentChanges() {
+        val entry = JSONObject()
+            .put("size", 452)
+            .put("modified", 1_798_050_932_819_000_000L)
+            .put("hash", 3_944_710_218_691_876_723L)
+        val same = JSONObject(entry.toString())
+        val changed = JSONObject(entry.toString()).put("hash", 3_944_710_218_691_876_724L)
+        assertEquals(manifestObjectSig(entry), manifestObjectSig(same))
+        assertNotEquals(manifestObjectSig(entry), manifestObjectSig(changed))
+        assertEquals("", manifestObjectSig(JSONObject()))
+        assertEquals("", manifestObjectSig(null))
+    }
+
+    @Test
+    fun remoteMetadataSignatureSkipsOnlyUnchangedPathMetaAndManifest() {
+        val meta = WinMeta(id = "doc-1", created = 100, modified = 200)
+        val entry = JSONObject().put("size", 1941).put("modified", 9000L).put("hash", 1234L)
+        val baseline = remoteMetadataSig("Playground.xml", meta, entry)
+        assertEquals(baseline, remoteMetadataSig("Playground.xml", meta, JSONObject(entry.toString())))
+        assertNotEquals(baseline, remoteMetadataSig("Other.xml", meta, entry))
+        assertNotEquals(baseline, remoteMetadataSig("Playground.xml", meta.copy(modified = 201), entry))
+        assertNotEquals(
+            baseline,
+            remoteMetadataSig("Playground.xml", meta, JSONObject(entry.toString()).put("hash", 1235L)),
+        )
+        assertEquals("", remoteMetadataSig("Playground.xml", meta, null))
+    }
+
+    @Test
+    fun manifestEntryMatchesLocalAssetBytes() {
+        val bytes = "local asset content".toByteArray(Charsets.UTF_8)
+        val entry = JSONObject().put("size", bytes.size.toLong()).put("modified", 1L).put("hash", 55L)
+        // The hash scheme below mirrors putManifestSig: first 8 SHA-256 bytes as a positive Long.
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        var hash = 0L
+        for (i in 0 until 8) hash = (hash shl 8) or (digest[i].toLong() and 0xFF)
+        hash = hash and 0x7fffffffffffffffL
+        entry.put("hash", hash)
+        org.junit.Assert.assertTrue(manifestObjectMatchesBytes(entry, bytes))
+        org.junit.Assert.assertFalse(manifestObjectMatchesBytes(entry, bytes + 1))
+        org.junit.Assert.assertFalse(manifestObjectMatchesBytes(JSONObject(), bytes))
+        org.junit.Assert.assertFalse(manifestObjectMatchesBytes(null, bytes))
+    }
+
+    @Test
+    fun assetMetadataSignatureDetectsManifestAndPathChanges() {
+        val entry = JSONObject().put("size", 435).put("modified", 1000L).put("hash", 55L)
+        val baseline = assetMetadataSig(".assets/guides/meeting-notes.md", entry)
+        assertEquals(baseline, assetMetadataSig(".assets/guides/meeting-notes.md", JSONObject(entry.toString())))
+        assertNotEquals(baseline, assetMetadataSig(".assets/guides/other.md", entry))
+        assertNotEquals(
+            baseline,
+            assetMetadataSig(".assets/guides/meeting-notes.md", JSONObject(entry.toString()).put("size", 452)),
+        )
+        assertEquals("", assetMetadataSig(".assets/guides/meeting-notes.md", null))
     }
 }

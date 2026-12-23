@@ -1,5 +1,6 @@
 package com.quietnext.android.data
 
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
@@ -19,8 +20,28 @@ private fun encodeRelativePath(path: String): String =
         .joinToString("/") { AwsV4Signer.encodeRfc3986(it) }
 
 private fun readErrorSnippet(connection: HttpURLConnection): String =
-    runCatching { connection.errorStream?.bufferedReader()?.use { it.readText().take(280) }.orEmpty() }
+    runCatching { connection.errorStream?.use { stream -> stream.bufferedReader().readText().take(280) }.orEmpty() }
         .getOrDefault("")
+
+private fun <T> retryIo(block: () -> T): T {
+    var attempt = 0
+    while (true) {
+        try {
+            return block()
+        } catch (e: RemoteStorageException) {
+            throw e
+        } catch (e: IOException) {
+            if (attempt >= 2) throw e
+            attempt++
+            try {
+                Thread.sleep(300L * attempt)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
+            }
+        }
+    }
+}
 
 class WindowsWebDavStore(
     url: String,
@@ -43,67 +64,92 @@ class WindowsWebDavStore(
         val connection = URL(target).openConnection() as HttpURLConnection
         connection.requestMethod = method
         connection.connectTimeout = 15_000
-        connection.readTimeout = 30_000
+        connection.readTimeout = 45_000
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         authHeader()?.let { connection.setRequestProperty("Authorization", it) }
         return connection
     }
 
+    @Synchronized
     private fun ensureParent(path: String) {
         val parts = path.trim().trimStart('/').split('/').dropLast(1).filter { it.isNotBlank() }
         var current = ""
         for (part in parts) {
             current = if (current.isEmpty()) part else "$current/$part"
             if (!madeDirs.add(current)) continue
-            val connection = open("MKCOL", current)
-            try {
-                val code = connection.responseCode
-                if (code !in 200..299 && code != 405 && code != 409 && code != 301 && code != 302) {
-                    throw RemoteStorageException("WebDAV 创建目录失败（HTTP $code）：${readErrorSnippet(connection)}")
+            retryIo {
+                val connection = open("MKCOL", current)
+                try {
+                    val code = connection.responseCode
+                    if (code !in 200..299 && code != 405 && code != 409 && code != 301 && code != 302) {
+                        val detail = readErrorSnippet(connection)
+                        throw RemoteStorageException("WebDAV 创建目录失败（HTTP $code）：$detail")
+                    }
+                    runCatching { connection.inputStream?.use { it.readBytes() } }
+                } catch (e: IOException) {
+                    connection.disconnect()
+                    throw e
                 }
-            } finally {
-                connection.disconnect()
             }
         }
     }
 
-    override fun get(path: String): ByteArray? {
+    override fun get(path: String): ByteArray? = retryIo {
         val connection = open("GET", path)
         try {
             val code = connection.responseCode
-            if (code == 404) return null
-            if (code !in 200..299) throw RemoteStorageException("WebDAV 下载失败（HTTP $code）：${readErrorSnippet(connection)}")
-            return connection.inputStream.use { it.readBytes() }
-        } finally {
+            if (code == 404) {
+                readErrorSnippet(connection)
+                return@retryIo null
+            }
+            if (code !in 200..299) {
+                val detail = readErrorSnippet(connection)
+                throw RemoteStorageException("WebDAV 下载失败（HTTP $code）：$detail")
+            }
+            connection.inputStream.use { it.readBytes() }
+        } catch (e: IOException) {
             connection.disconnect()
+            throw e
         }
     }
 
     override fun put(path: String, bytes: ByteArray) {
         ensureParent(path)
-        val connection = open("PUT", path)
-        try {
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/octet-stream")
-            connection.setRequestProperty("Content-Length", bytes.size.toString())
-            connection.outputStream.use { it.write(bytes) }
-            val code = connection.responseCode
-            if (code !in 200..299) throw RemoteStorageException("WebDAV 上传失败（HTTP $code）：${readErrorSnippet(connection)}")
-        } finally {
-            connection.disconnect()
+        retryIo {
+            val connection = open("PUT", path)
+            try {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/octet-stream")
+                connection.setRequestProperty("Content-Length", bytes.size.toString())
+                connection.outputStream.use { it.write(bytes) }
+                val code = connection.responseCode
+                if (code !in 200..299) {
+                    val detail = readErrorSnippet(connection)
+                    throw RemoteStorageException("WebDAV 上传失败（HTTP $code）：$detail")
+                }
+                runCatching { connection.inputStream?.use { it.readBytes() } }
+            } catch (e: IOException) {
+                connection.disconnect()
+                throw e
+            }
         }
     }
 
     override fun delete(path: String) {
-        val connection = open("DELETE", path)
-        try {
-            val code = connection.responseCode
-            if (code != 404 && code !in 200..299) {
-                throw RemoteStorageException("WebDAV 删除失败（HTTP $code）：${readErrorSnippet(connection)}")
+        retryIo {
+            val connection = open("DELETE", path)
+            try {
+                val code = connection.responseCode
+                if (code != 404 && code !in 200..299) {
+                    val detail = readErrorSnippet(connection)
+                    throw RemoteStorageException("WebDAV 删除失败（HTTP $code）：$detail")
+                }
+                if (code != 404) runCatching { connection.inputStream?.use { it.readBytes() } }
+            } catch (e: IOException) {
+                connection.disconnect()
+                throw e
             }
-        } finally {
-            connection.disconnect()
         }
     }
 }
@@ -147,22 +193,20 @@ class WindowsS3Store(
         )
         connection.requestMethod = method
         connection.connectTimeout = 15_000
-        connection.readTimeout = 30_000
+        connection.readTimeout = 45_000
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.setRequestProperty("x-amz-date", amzDate)
         connection.setRequestProperty("x-amz-content-sha256", payloadHash)
         connection.setRequestProperty("Authorization", authorization)
         if (payload != null) {
-            connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/octet-stream")
             connection.setRequestProperty("Content-Length", payload.size.toString())
-            connection.outputStream.use { it.write(payload) }
         }
         return connection
     }
 
-    override fun get(path: String): ByteArray? {
+    override fun get(path: String): ByteArray? = retryIo {
         val connection = request("GET", path, null)
         try {
             val code = connection.responseCode
@@ -174,34 +218,52 @@ class WindowsS3Store(
                 if (detail.contains("AccessDenied", ignoreCase = true)) {
                     throw RemoteStorageException("S3 访问被拒绝（HTTP 404）：${detail.take(180)}")
                 }
-                return null
+                return@retryIo null
             }
-            if (code !in 200..299) throw RemoteStorageException("S3 下载失败（HTTP $code）：${readErrorSnippet(connection)}")
-            return connection.inputStream.use { it.readBytes() }
-        } finally {
+            if (code !in 200..299) {
+                val detail = readErrorSnippet(connection)
+                throw RemoteStorageException("S3 下载失败（HTTP $code）：$detail")
+            }
+            connection.inputStream.use { it.readBytes() }
+        } catch (e: IOException) {
             connection.disconnect()
+            throw e
         }
     }
 
     override fun put(path: String, bytes: ByteArray) {
-        val connection = request("PUT", path, bytes)
-        try {
-            val code = connection.responseCode
-            if (code !in 200..299) throw RemoteStorageException("S3 上传失败（HTTP $code）：${readErrorSnippet(connection)}")
-        } finally {
-            connection.disconnect()
+        retryIo {
+            val connection = request("PUT", path, bytes)
+            try {
+                connection.doOutput = true
+                connection.outputStream.use { it.write(bytes) }
+                val code = connection.responseCode
+                if (code !in 200..299) {
+                    val detail = readErrorSnippet(connection)
+                    throw RemoteStorageException("S3 上传失败（HTTP $code）：$detail")
+                }
+                runCatching { connection.inputStream?.use { it.readBytes() } }
+            } catch (e: IOException) {
+                connection.disconnect()
+                throw e
+            }
         }
     }
 
     override fun delete(path: String) {
-        val connection = request("DELETE", path, null)
-        try {
-            val code = connection.responseCode
-            if (code != 404 && code !in 200..299) {
-                throw RemoteStorageException("S3 删除失败（HTTP $code）：${readErrorSnippet(connection)}")
+        retryIo {
+            val connection = request("DELETE", path, null)
+            try {
+                val code = connection.responseCode
+                if (code != 404 && code !in 200..299) {
+                    val detail = readErrorSnippet(connection)
+                    throw RemoteStorageException("S3 删除失败（HTTP $code）：$detail")
+                }
+                if (code != 404) runCatching { connection.inputStream?.use { it.readBytes() } }
+            } catch (e: IOException) {
+                connection.disconnect()
+                throw e
             }
-        } finally {
-            connection.disconnect()
         }
     }
 }

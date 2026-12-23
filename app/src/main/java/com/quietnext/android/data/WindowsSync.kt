@@ -13,9 +13,10 @@ import java.util.UUID
 private const val WIN_INDEX = ".quiet/index.json"
 private const val WIN_FORMAT = ".quiet/format.json"
 private const val WIN_MANIFEST = ".quietnext-sync/manifest.json"
-private const val DOWNLOAD_CONCURRENCY = 4
+private const val DOWNLOAD_CONCURRENCY = 6
+private const val UPLOAD_CONCURRENCY = 6
 
-private data class WinMeta(
+internal data class WinMeta(
     val id: String,
     val created: Long = 0,
     val modified: Long = 0,
@@ -41,6 +42,17 @@ private data class RemoteWindowsDoc(
     val meta: WinMeta,
     val modifiedMs: Long,
     val remoteFp: String,
+    val remoteSig: String,
+)
+
+private data class RemoteDocCandidate(
+    val path: String,
+    val format: WindowsDocFormat,
+    val meta: WinMeta,
+    val id: String,
+    val manifestObj: JSONObject?,
+    val preSig: String,
+    val metadataOnly: Boolean,
 )
 
 private data class RemoteWindowsFolder(
@@ -64,12 +76,14 @@ private data class RemoteWindowsBundle(
     val indexById: Map<String, String>,
     val skippedCount: Int,
     val empty: Boolean,
+    val assetSigs: Map<String, String>,
 )
 
 private data class StoredDocState(
     val path: String,
     val localFp: String,
     val remoteFp: String,
+    val remoteSig: String = "",
 )
 
 private data class StoredState(
@@ -77,6 +91,8 @@ private data class StoredState(
     val docs: Map<String, StoredDocState> = emptyMap(),
     val folders: Map<String, String> = emptyMap(),
     val assets: Map<String, String> = emptyMap(),
+    val assetSigs: Map<String, String> = emptyMap(),
+    val assetHashes: Map<String, String> = emptyMap(),
 )
 
 private class AssetMap(initial: Map<String, String>) {
@@ -136,6 +152,7 @@ private data class FinalRemoteDoc(
     val path: String,
     val remoteFp: String,
     val folderPath: String,
+    val remoteSig: String,
 )
 
 class WindowsSyncManager(
@@ -152,7 +169,7 @@ class WindowsSyncManager(
         val local = repository.buildArchive()
         val state = loadState()
         val assetMap = AssetMap(state.assets)
-        val remote = loadRemote(store, assetMap, state, onProgress)
+        val remote = loadRemote(store, assetMap, state, local, action, onProgress)
         onProgress("合并本地与云端…")
 
         if (remote.empty && (action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL)) {
@@ -312,7 +329,7 @@ class WindowsSyncManager(
             )
             val changed = existing != entity
             finalDocsById[remoteDoc.id] = entity
-            finalRemoteDocs[remoteDoc.id] = FinalRemoteDoc(remoteDoc.path, remoteDoc.remoteFp, remoteDoc.folderPath)
+            finalRemoteDocs[remoteDoc.id] = FinalRemoteDoc(remoteDoc.path, remoteDoc.remoteFp, remoteDoc.folderPath, remoteDoc.remoteSig)
             if (changed) localChanged = true
             downloadedDocs++
         }
@@ -373,7 +390,7 @@ class WindowsSyncManager(
                     when (action) {
                         SyncAction.UPLOAD -> {
                             if (baseline == null || localChangedSince || pathChanged) queueUpload(plan)
-                            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+                            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
                         }
                         SyncAction.DOWNLOAD -> {
                             applyRemoteDoc(rd)
@@ -381,7 +398,7 @@ class WindowsSyncManager(
                         SyncAction.BIDIRECTIONAL -> {
                             when {
                                 !localChangedSince && !remoteChanged && !pathChanged -> {
-                                    finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+                                    finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
                                 }
                                 localChangedSince && !remoteChanged -> queueUpload(plan)
                                 !localChangedSince && remoteChanged -> applyRemoteDoc(rd)
@@ -424,7 +441,7 @@ class WindowsSyncManager(
                                             val copyPlan = planLocalDoc(copyEntity, copyFolderPath, null, takenPaths)
                                             takenPaths.add(copyPlan.path.lowercase())
                                             queueUpload(copyPlan)
-                                            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+                                            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
                                             localChanged = true
                                         }
                                     }
@@ -498,18 +515,28 @@ class WindowsSyncManager(
         var uploadedAssets = 0
         val assetUploads = LinkedHashSet<String>()
         if (uploadEnabled) {
-            for ((localName, bytes) in finalAssets) {
-                val cloudPath = assetMap.cloudFor(localName)
-                val remoteBytes = remote.assets[cloudPath]
-                if (remoteBytes == null || !remoteBytes.contentEquals(bytes)) {
-                    assetUploads.add(localName)
+            if (replaceRemote) {
+                finalAssets.keys.forEach { assetUploads.add(it) }
+            } else {
+                for ((localName, bytes) in finalAssets) {
+                    val cloudPath = assetMap.cloudFor(localName)
+                    val remoteBytes = remote.assets[cloudPath]
+                    val remoteSig = remote.assetSigs[cloudPath]
+                    val localHash = sha256Hex(bytes)
+                    val same = when {
+                        remoteBytes != null -> remoteBytes.contentEquals(bytes)
+                        manifestObjectMatchesBytes(remote.manifestFiles.optJSONObject(cloudPath), bytes) -> true
+                        else -> remoteSig != null && remoteSig.isNotBlank() &&
+                            remoteSig == state.assetSigs[cloudPath] && localHash == state.assetHashes[cloudPath]
+                    }
+                    if (!same) assetUploads.add(localName)
                 }
             }
         }
         val assetDeletes = LinkedHashSet<String>()
         if (replaceRemote) {
             val targetCloud = finalAssets.keys.map { assetMap.cloudFor(it) }.toSet()
-            remote.assets.keys.forEach { cloud ->
+            remote.assetSigs.keys.forEach { cloud ->
                 if (cloud !in targetCloud) assetDeletes.add(cloud)
             }
         }
@@ -531,16 +558,16 @@ class WindowsSyncManager(
         // Prepare asset cloud paths and upload assets first.
         if (uploadEnabled) {
             val nowSec = now / 1000
-            var assetIndex = 0
-            for (localName in assetUploads) {
-                val bytes = finalAssets[localName] ?: continue
-                assetIndex++
-                onProgress("上传附件 $assetIndex/${assetUploads.size}")
-                val cloudPath = assetMap.cloudFor(localName)
-                store.put(cloudPath, bytes)
-                putManifestSig(manifestFiles, cloudPath, bytes, now)
-                uploadedAssets++
-                remoteFilesChanged = true
+            val assetUploadItems = assetUploads.mapNotNull { localName ->
+                finalAssets[localName]?.let { assetMap.cloudFor(localName) to it }
+            }
+            if (assetUploadItems.isNotEmpty()) {
+                uploadInBatches(store, assetUploadItems, "上传附件", onProgress)
+                for ((cloudPath, bytes) in assetUploadItems) {
+                    putManifestSig(manifestFiles, cloudPath, bytes, now)
+                    uploadedAssets++
+                    remoteFilesChanged = true
+                }
             }
             for (cloudPath in assetDeletes) {
                 store.delete(cloudPath)
@@ -624,23 +651,25 @@ class WindowsSyncManager(
             }
             // Document uploads.
             val assetCloudPath: (String) -> String = { local -> assetMap.cloudFor(local) }
-            var uploadIndex = 0
-            for (plan in uploads.values) {
-                uploadIndex++
-                onProgress("上传文档 $uploadIndex/${uploads.size}")
-                val bytes = serializeUpload(plan, assetCloudPath)
-                store.put(plan.path, bytes)
-                putManifestSig(manifestFiles, plan.path, bytes, plan.doc.updatedAt)
-                uploadedDocs++
-                remoteFilesChanged = true
-                val existingMeta = (plan.oldPath?.let { remote.index.optJSONObject(it) } ?: remote.index.optJSONObject(plan.path))
-                val meta = buildUploadMeta(existingMeta, plan.doc, plan.folderPath)
-                val remoteTitle = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.title.ifBlank { WindowsFormat.titleFromFileName(plan.path) }
-                    else WindowsFormat.titleFromFileName(plan.path)
-                val remoteIcon = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.icon else ""
-                val remoteFp = remoteFingerprint(plan.path, bytes, meta, remoteTitle, remoteIcon)
-                uploadedDocInfo[plan.doc.id] = UploadedRemoteInfo(plan.path, remoteFp)
-                finalRemoteDocs[plan.doc.id] = FinalRemoteDoc(plan.path, remoteFp, plan.folderPath)
+            val docUploadItems = uploads.values.map { plan ->
+                plan to serializeUpload(plan, assetCloudPath)
+            }
+            if (docUploadItems.isNotEmpty()) {
+                uploadInBatches(store, docUploadItems.map { it.first.path to it.second }, "上传文档", onProgress)
+                for ((plan, bytes) in docUploadItems) {
+                    putManifestSig(manifestFiles, plan.path, bytes, plan.doc.updatedAt)
+                    uploadedDocs++
+                    remoteFilesChanged = true
+                    val existingMeta = (plan.oldPath?.let { remote.index.optJSONObject(it) } ?: remote.index.optJSONObject(plan.path))
+                    val meta = buildUploadMeta(existingMeta, plan.doc, plan.folderPath)
+                    val remoteTitle = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.title.ifBlank { WindowsFormat.titleFromFileName(plan.path) }
+                        else WindowsFormat.titleFromFileName(plan.path)
+                    val remoteIcon = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.icon else ""
+                    val remoteFp = remoteFingerprint(plan.path, bytes, meta, remoteTitle, remoteIcon)
+                    val remoteSig = remoteMetadataSig(plan.path, meta, manifestFiles.optJSONObject(plan.path))
+                    uploadedDocInfo[plan.doc.id] = UploadedRemoteInfo(plan.path, remoteFp)
+                    finalRemoteDocs[plan.doc.id] = FinalRemoteDoc(plan.path, remoteFp, plan.folderPath, remoteSig)
+                }
             }
             // Write manifest.
             if (remoteFilesChanged || remote.manifest == null) {
@@ -685,7 +714,7 @@ class WindowsSyncManager(
             val doc = finalDocsById[id]?.takeIf { it.deletedAt == null } ?: continue
             if (id in skippedLocalDocIds || doc.kind == DocKind.TABLE || doc.encrypted) continue
             val localFp = fingerprintLocal(doc, remoteInfo.path, remoteInfo.folderPath)
-            newDocsState[id] = StoredDocState(remoteInfo.path, localFp, remoteInfo.remoteFp)
+            newDocsState[id] = StoredDocState(remoteInfo.path, localFp, remoteInfo.remoteFp, remoteInfo.remoteSig)
         }
         // Also keep unchanged state entries for remote docs that still exist on cloud and remain mapped.
         // (State for docs not touched above but unchanged is already preserved via finalRemoteDocs only where
@@ -698,17 +727,32 @@ class WindowsSyncManager(
                 remoteInfo.path,
                 fingerprintLocal(plan.doc, remoteInfo.path, remoteInfo.folderPath),
                 remoteInfo.remoteFp,
+                remoteInfo.remoteSig,
             )
         }
         val newFolderState = LinkedHashMap<String, String>()
         finalFolders.values.forEach { folder ->
             finalFolderPathById[folder.id]?.let { newFolderState[folder.id] = it }
         }
+        val newAssetSigs = LinkedHashMap<String, String>()
+        val newAssetHashes = LinkedHashMap<String, String>()
+        for ((localName, bytes) in finalAssets) {
+            val cloudPath = assetMap.cloudFor(localName)
+            newAssetHashes[cloudPath] = sha256Hex(bytes)
+            val sig = if (uploadEnabled && localName in assetUploads) {
+                manifestObjectSig(manifestFiles.optJSONObject(cloudPath))
+            } else {
+                remote.assetSigs[cloudPath].orEmpty()
+            }
+            if (sig.isNotBlank()) newAssetSigs[cloudPath] = sig
+        }
         val newState = StoredState(
             lastSyncAt = now,
             docs = newDocsState,
             folders = newFolderState,
             assets = assetMap.localToCloud,
+            assetSigs = newAssetSigs,
+            assetHashes = newAssetHashes,
         )
         saveState(newState)
         settingsStore.update { it.copy(syncLastAt = now) }
@@ -794,12 +838,18 @@ class WindowsSyncManager(
                 wordCount = if (kind == DocKind.BOARD) 0 else MarkdownParser.wordCount(rd.content),
             )
             finalDocsById[rd.id] = entity
-            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
             downloaded++
         }
         val finalAssets = LinkedHashMap<String, ByteArray>()
         remote.assets.forEach { (cloudPath, bytes) ->
             finalAssets[assetMap.localFor(cloudPath)] = bytes
+        }
+        remote.assetSigs.keys.forEach { cloudPath ->
+            val localName = assetMap.localFor(cloudPath)
+            if (!finalAssets.containsKey(localName)) {
+                local.assets[localName]?.let { finalAssets[localName] = it }
+            }
         }
         val bundle = LibraryBundle(
             version = 1,
@@ -816,14 +866,35 @@ class WindowsSyncManager(
         val docsState = LinkedHashMap<String, StoredDocState>()
         for ((id, info) in finalRemoteDocs) {
             val doc = finalDocsById[id] ?: continue
-            docsState[id] = StoredDocState(info.path, fingerprintLocal(doc, info.path, info.folderPath), info.remoteFp)
+            docsState[id] = StoredDocState(
+                info.path,
+                fingerprintLocal(doc, info.path, info.folderPath),
+                info.remoteFp,
+                info.remoteSig,
+            )
         }
         val folderState = LinkedHashMap<String, String>()
         finalFolders.values.forEach { folder ->
             folderState[folder.id] = remote.folders.firstOrNull { it.id == folder.id }?.path
                 ?: WindowsFormat.safeFileName(folder.name)
         }
-        val newState = StoredState(now, docsState, folderState, assetMap.localToCloud)
+        val assetState = LinkedHashMap<String, String>()
+        val assetSigsState = LinkedHashMap<String, String>()
+        val assetHashesState = LinkedHashMap<String, String>()
+        for ((localName, bytes) in finalAssets) {
+            val cloudPath = assetMap.localToCloud[localName] ?: continue
+            assetState[localName] = cloudPath
+            assetHashesState[cloudPath] = sha256Hex(bytes)
+            remote.assetSigs[cloudPath]?.takeIf { it.isNotBlank() }?.let { assetSigsState[cloudPath] = it }
+        }
+        val newState = StoredState(
+            lastSyncAt = now,
+            docs = docsState,
+            folders = folderState,
+            assets = assetState,
+            assetSigs = assetSigsState,
+            assetHashes = assetHashesState,
+        )
         settingsStore.update { it.copy(syncLastAt = now) }
         val skipped = remote.skippedCount
         val suffix = if (skipped > 0) "；跳过 $skipped 个 Windows 数据表文件" else ""
@@ -841,15 +912,20 @@ class WindowsSyncManager(
         store: WindowsObjectStore,
         assetMap: AssetMap,
         state: StoredState,
+        local: LibraryArchive,
+        action: SyncAction,
         onProgress: (String) -> Unit,
     ): RemoteWindowsBundle {
         onProgress("读取云端清单…")
-        val indexBytes = store.get(WIN_INDEX)
+        val (indexBytes, manifestBytes, formatBytes) = coroutineScope {
+            val indexDeferred = async { store.get(WIN_INDEX) }
+            val manifestDeferred = async { store.get(WIN_MANIFEST) }
+            val formatDeferred = async { store.get(WIN_FORMAT) }
+            Triple(indexDeferred.await(), manifestDeferred.await(), formatDeferred.await())
+        }
         val index = indexBytes?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() } ?: JSONObject()
-        val manifestBytes = store.get(WIN_MANIFEST)
         val manifest = manifestBytes?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
         val manifestFiles = manifest?.optJSONObject("files")?.let { JSONObject(it.toString()) } ?: JSONObject()
-        val formatBytes = store.get(WIN_FORMAT)
 
         val indexById = HashMap<String, String>()
         index.keys().asSequence().forEach { key ->
@@ -859,11 +935,32 @@ class WindowsSyncManager(
             }
         }
 
-        // Assets listed in the Windows manifest.
+        // Assets listed in the Windows manifest, downloaded incrementally.
         val assets = LinkedHashMap<String, ByteArray>()
+        val assetSigs = LinkedHashMap<String, String>()
         val assetKeys = manifestFiles.keys().asSequence().filter { WindowsFormat.isAssetPath(it) }.toList()
-        if (assetKeys.isNotEmpty()) {
-            val fetchedAssets = downloadInBatches(store, assetKeys, "读取附件", onProgress)
+        val assetDownloads = mutableListOf<String>()
+        for (cloudPath in assetKeys) {
+            val manifestObj = manifestFiles.optJSONObject(cloudPath)
+            val sig = assetMetadataSig(cloudPath, manifestObj)
+            assetSigs[cloudPath] = sig
+            val localName = assetMap.localFor(cloudPath)
+            val localBytes = local.assets[localName]
+            val localHash = localBytes?.let { sha256Hex(it) }
+            val remoteUnchanged = sig.isNotBlank() && state.assetSigs[cloudPath] == sig
+            val matchesRemote = localBytes != null && manifestObjectMatchesBytes(manifestObj, localBytes)
+            val skip = when {
+                localBytes == null -> false
+                action == SyncAction.UPLOAD || action == SyncAction.OVERWRITE_REMOTE -> true
+                matchesRemote -> true
+                action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL ->
+                    remoteUnchanged && localHash != null && state.assetHashes[cloudPath] == localHash
+                else -> remoteUnchanged
+            }
+            if (!skip) assetDownloads.add(cloudPath)
+        }
+        if (assetDownloads.isNotEmpty()) {
+            val fetchedAssets = downloadInBatches(store, assetDownloads, "读取附件", onProgress)
             for ((cloudPath, bytes) in fetchedAssets) {
                 assets[cloudPath] = bytes
                 assetMap.localFor(cloudPath)
@@ -879,8 +976,7 @@ class WindowsSyncManager(
             if (!path.endsWith("/") && !WindowsFormat.isInternalPath(path) && WindowsFormat.isDocumentPath(path)) candidates.add(path)
         }
 
-        val formats = LinkedHashMap<String, WindowsDocFormat>()
-        val docPaths = mutableListOf<String>()
+        val docCandidates = mutableListOf<RemoteDocCandidate>()
         var skippedRemoteTables = 0
         for (path in candidates) {
             val format = WindowsFormat.formatOf(path) ?: continue
@@ -889,11 +985,43 @@ class WindowsSyncManager(
                 skippedRemoteTables++
                 continue
             }
-            formats[path] = format
-            docPaths.add(path)
+            val metaObj = index.optJSONObject(path)
+            val manifestObj = manifestFiles.optJSONObject(path)
+            val rawMeta = parseMeta(metaObj, indexById.entries.firstOrNull { it.value == path }?.key ?: stableId("doc:$path"))
+                .let { m ->
+                    if (m.modified == 0L) {
+                        val modNanos = manifestObj?.optLong("modified", 0L) ?: 0L
+                        if (modNanos > 0) m.copy(modified = modNanos / 1_000_000_000L) else m
+                    } else m
+                }
+            val id = indexById.entries.firstOrNull { it.value == path }?.key ?: rawMeta.id
+            val normalizedMeta = rawMeta.copy(id = id)
+            val preSig = remoteMetadataSig(path, normalizedMeta, manifestObj)
+            val stored = state.docs[id]
+            val metadataOnly = when (action) {
+                SyncAction.OVERWRITE_REMOTE -> true
+                SyncAction.UPLOAD -> stored == null || (stored.path == path && stored.remoteFp.isNotBlank())
+                SyncAction.BIDIRECTIONAL ->
+                    preSig.isNotBlank() && stored != null && stored.path == path &&
+                        stored.remoteSig == preSig && stored.remoteFp.isNotBlank()
+                else -> false
+            }
+            docCandidates.add(
+                RemoteDocCandidate(
+                    path = path,
+                    format = format,
+                    meta = normalizedMeta,
+                    id = id,
+                    manifestObj = manifestObj,
+                    preSig = preSig,
+                    metadataOnly = metadataOnly,
+                ),
+            )
         }
-        val docBytes = if (docPaths.isNotEmpty()) {
-            downloadInBatches(store, docPaths, "下载文档", onProgress)
+
+        val docDownloads = docCandidates.filter { !it.metadataOnly }.map { it.path }
+        val docBytes = if (docDownloads.isNotEmpty()) {
+            downloadInBatches(store, docDownloads, "下载文档", onProgress)
         } else {
             emptyMap()
         }
@@ -919,23 +1047,37 @@ class WindowsSyncManager(
             }
         }
 
-        for (path in docPaths) {
-            val format = formats[path] ?: continue
-            val bytes = docBytes[path] ?: continue
-            val metaObj = index.optJSONObject(path)
-            val manifestObj = manifestFiles.optJSONObject(path)
-            val meta = parseMeta(metaObj, indexById.entries.firstOrNull { it.value == path }?.key ?: stableId("doc:$path"))
-                .let { m ->
-                    if (m.modified == 0L) {
-                        val modNanos = manifestObj?.optLong("modified", 0L) ?: 0L
-                        if (modNanos > 0) m.copy(modified = modNanos / 1_000_000_000L) else m
-                    } else m
-                }
-            val id = indexById.entries.firstOrNull { it.value == path }?.key ?: meta.id
-            val normalizedMeta = meta.copy(id = id)
+        for (candidate in docCandidates) {
+            val stored = state.docs[candidate.id]
+            val modifiedMs = candidate.meta.modified.takeIf { it > 0 }?.times(1000)
+                ?: candidate.manifestObj?.optLong("modified", 0L)?.takeIf { it > 0 }?.div(1_000_000L)
+                ?: 0L
+            val folderPath = candidate.path.substringBeforeLast('/', "")
+            if (candidate.metadataOnly) {
+                val storedFp = stored?.takeIf { it.path == candidate.path }?.remoteFp.orEmpty()
+                docs.add(
+                    RemoteWindowsDoc(
+                        id = candidate.id,
+                        path = candidate.path,
+                        folderPath = folderPath,
+                        format = candidate.format,
+                        title = WindowsFormat.titleFromFileName(candidate.path),
+                        icon = "",
+                        content = "",
+                        rawBytes = ByteArray(0),
+                        meta = candidate.meta,
+                        modifiedMs = modifiedMs,
+                        remoteFp = storedFp,
+                        remoteSig = candidate.preSig,
+                    ),
+                )
+                continue
+            }
+            val bytes = docBytes[candidate.path] ?: continue
+            val format = candidate.format
             val parsed: Triple<String, String, String> = when (format) {
                 WindowsDocFormat.DOCX_XML -> {
-                    val parsedDoc = WindowsFormat.docxToMarkdown(String(bytes, Charsets.UTF_8), path) { cloud ->
+                    val parsedDoc = WindowsFormat.docxToMarkdown(String(bytes, Charsets.UTF_8), candidate.path) { cloud ->
                         assetMap.localFor(cloud)
                     }
                     Triple(parsedDoc.title, parsedDoc.icon, parsedDoc.content)
@@ -943,35 +1085,33 @@ class WindowsSyncManager(
                 WindowsDocFormat.MARKDOWN -> {
                     val raw = String(bytes, Charsets.UTF_8)
                     val content = WindowsFormat.rewriteMarkdownAssetLinks(
-                        raw, path, toAndroid = true,
+                        raw, candidate.path, toAndroid = true,
                         assetLocalName = { cloud -> assetMap.localFor(cloud) },
                         assetCloudPath = { local -> assetMap.cloudFor(local) },
                     )
-                    Triple(WindowsFormat.titleFromFileName(path), "", content)
+                    Triple(WindowsFormat.titleFromFileName(candidate.path), "", content)
                 }
                 WindowsDocFormat.EXCALIDRAW -> Triple(
-                    WindowsFormat.titleFromFileName(path), "",
+                    WindowsFormat.titleFromFileName(candidate.path), "",
                     WindowsFormat.excalidrawToAndroid(String(bytes, Charsets.UTF_8)),
                 )
                 WindowsDocFormat.SQLITE -> continue
             }
-            val modifiedMs = normalizedMeta.modified.takeIf { it > 0 }?.times(1000)
-                ?: manifestObj?.optLong("modified", 0L)?.takeIf { it > 0 }?.div(1_000_000L)
-                ?: 0L
-            val remoteFp = remoteFingerprint(path, bytes, normalizedMeta, parsed.first, parsed.second)
+            val remoteFp = remoteFingerprint(candidate.path, bytes, candidate.meta, parsed.first, parsed.second)
             docs.add(
                 RemoteWindowsDoc(
-                    id = id,
-                    path = path,
-                    folderPath = path.substringBeforeLast('/', ""),
+                    id = candidate.id,
+                    path = candidate.path,
+                    folderPath = folderPath,
                     format = format,
                     title = parsed.first,
                     icon = parsed.second,
                     content = parsed.third,
                     rawBytes = bytes,
-                    meta = normalizedMeta,
+                    meta = candidate.meta,
                     modifiedMs = modifiedMs,
                     remoteFp = remoteFp,
+                    remoteSig = candidate.preSig,
                 ),
             )
         }
@@ -1010,6 +1150,7 @@ class WindowsSyncManager(
             indexById = indexById,
             skippedCount = skippedRemoteTables,
             empty = empty,
+            assetSigs = assetSigs,
         )
     }
 
@@ -1034,6 +1175,24 @@ class WindowsSyncManager(
             onProgress("$label ${minOf(index, paths.size)}/${paths.size}")
         }
         result
+    }
+
+    private suspend fun uploadInBatches(
+        store: WindowsObjectStore,
+        items: List<Pair<String, ByteArray>>,
+        label: String,
+        onProgress: (String) -> Unit,
+    ) = coroutineScope {
+        var index = 0
+        while (index < items.size) {
+            val end = minOf(index + UPLOAD_CONCURRENCY, items.size)
+            val chunk = items.subList(index, end)
+            chunk.map { item ->
+                async { store.put(item.first, item.second) }
+            }.awaitAll()
+            index = end
+            onProgress("$label ${minOf(index, items.size)}/${items.size}")
+        }
     }
 
     private fun computeLocalFolderPaths(
@@ -1228,12 +1387,7 @@ class WindowsSyncManager(
     }
 
     private fun putManifestSig(files: JSONObject, path: String, bytes: ByteArray, modifiedMs: Long) {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        var hash = 0L
-        for (i in 0 until minOf(8, digest.size)) {
-            hash = (hash shl 8) or (digest[i].toLong() and 0xFF)
-        }
-        hash = hash and 0x7fffffffffffffffL
+        val hash = manifestContentHash(bytes)
         val nanos = (if (modifiedMs > 0) modifiedMs else System.currentTimeMillis()) * 1_000_000L
         files.put(
             path,
@@ -1257,6 +1411,7 @@ class WindowsSyncManager(
                     path = path,
                     localFp = o.optString("local", ""),
                     remoteFp = o.optString("remote", ""),
+                    remoteSig = o.optString("remoteSig", ""),
                 )
             }
         }
@@ -1272,11 +1427,25 @@ class WindowsSyncManager(
             val cloud = assetsObj.optString(local)
             if (local.isNotBlank() && cloud.isNotBlank()) assets[local] = cloud
         }
+        val assetSigsObj = root.optJSONObject("assetSigs") ?: JSONObject()
+        val assetSigs = LinkedHashMap<String, String>()
+        assetSigsObj.keys().asSequence().forEach { cloud ->
+            val sig = assetSigsObj.optString(cloud)
+            if (cloud.isNotBlank() && sig.isNotBlank()) assetSigs[cloud] = sig
+        }
+        val assetHashesObj = root.optJSONObject("assetHashes") ?: JSONObject()
+        val assetHashes = LinkedHashMap<String, String>()
+        assetHashesObj.keys().asSequence().forEach { cloud ->
+            val hash = assetHashesObj.optString(cloud)
+            if (cloud.isNotBlank() && hash.isNotBlank()) assetHashes[cloud] = hash
+        }
         return StoredState(
             lastSyncAt = root.optLong("lastSyncAt", 0L),
             docs = docs,
             folders = folders,
             assets = assets,
+            assetSigs = assetSigs,
+            assetHashes = assetHashes,
         )
     }
 
@@ -1286,7 +1455,14 @@ class WindowsSyncManager(
         root.put("lastSyncAt", state.lastSyncAt)
         val docs = JSONObject()
         state.docs.forEach { (id, s) ->
-            docs.put(id, JSONObject().put("path", s.path).put("local", s.localFp).put("remote", s.remoteFp))
+            docs.put(
+                id,
+                JSONObject()
+                    .put("path", s.path)
+                    .put("local", s.localFp)
+                    .put("remote", s.remoteFp)
+                    .put("remoteSig", s.remoteSig),
+            )
         }
         root.put("docs", docs)
         val folders = JSONObject()
@@ -1295,6 +1471,12 @@ class WindowsSyncManager(
         val assets = JSONObject()
         state.assets.forEach { (local, cloud) -> assets.put(local, cloud) }
         root.put("assets", assets)
+        val assetSigs = JSONObject()
+        state.assetSigs.forEach { (cloud, sig) -> assetSigs.put(cloud, sig) }
+        root.put("assetSigs", assetSigs)
+        val assetHashes = JSONObject()
+        state.assetHashes.forEach { (cloud, hash) -> assetHashes.put(cloud, hash) }
+        root.put("assetHashes", assetHashes)
         runCatching {
             stateFile.parentFile?.mkdirs()
             stateFile.writeText(root.toString(2), Charsets.UTF_8)
@@ -1310,4 +1492,42 @@ private fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charset
 private fun sha256Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
     return digest.joinToString("") { "%02x".format(it) }
+}
+
+private fun manifestContentHash(bytes: ByteArray): Long {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    var hash = 0L
+    for (i in 0 until minOf(8, digest.size)) {
+        hash = (hash shl 8) or (digest[i].toLong() and 0xFF)
+    }
+    return hash and 0x7fffffffffffffffL
+}
+
+internal fun manifestObjectMatchesBytes(manifestObj: JSONObject?, bytes: ByteArray): Boolean {
+    if (manifestObj == null) return false
+    val size = manifestObj.optLong("size", Long.MIN_VALUE)
+    val hash = manifestObj.optLong("hash", Long.MIN_VALUE)
+    if (size == Long.MIN_VALUE || hash == Long.MIN_VALUE) return false
+    return size == bytes.size.toLong() && hash == manifestContentHash(bytes)
+}
+
+internal fun manifestObjectSig(manifestObj: JSONObject?): String {
+    if (manifestObj == null) return ""
+    val size = manifestObj.optLong("size", Long.MIN_VALUE)
+    val modified = manifestObj.optLong("modified", Long.MIN_VALUE)
+    val hash = manifestObj.optLong("hash", Long.MIN_VALUE)
+    if (size == Long.MIN_VALUE && modified == Long.MIN_VALUE && hash == Long.MIN_VALUE) return ""
+    return "$size|$modified|$hash"
+}
+
+internal fun remoteMetadataSig(path: String, meta: WinMeta, manifestObj: JSONObject?): String {
+    val sig = manifestObjectSig(manifestObj)
+    if (sig.isBlank()) return ""
+    return sha256Hex("$path\u0001${meta.canonical()}\u0001$sig")
+}
+
+internal fun assetMetadataSig(cloudPath: String, manifestObj: JSONObject?): String {
+    val sig = manifestObjectSig(manifestObj)
+    if (sig.isBlank()) return ""
+    return sha256Hex("$cloudPath\u0001$sig")
 }
