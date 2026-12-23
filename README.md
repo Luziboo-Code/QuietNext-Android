@@ -1,0 +1,89 @@
+# QuietNext Android
+
+本地优先、离线可用的 Android 多维笔记与知识库，参照 QuietNext Windows 版的功能与视觉设计实现。
+
+- **应用 ID**：`com.quietnext.android`
+- **版本**：1.0.0
+- **最低系统**：Android 8.0（API 26）；`compileSdk/targetSdk = 35`
+- **技术栈**：Kotlin、Jetpack Compose、Material 3、Room、Navigation Compose、Coil
+
+## 功能概览
+
+- **文档**：Markdown 块编辑 + 实时阅读渲染；标题、粗体/斜体/下划线/删除线/高亮/行内代码、文字颜色、引用/提示块、列表/待办、代码块、表格、公式、图片/附件/网页书签、文档引用、子文档；查找替换、目录、模板、批注、版本历史、回收站、评分/收藏/置顶、图标封面、复制、移动、加密、导出（MD/HTML/TXT/PDF）、打印、分屏编辑。
+- **多维表格**：表格 / 看板 / 画廊 / 时间轴四视图；文本、数字、单选、多选、日期、复选框、人员、链接、评分字段；筛选、排序、分组、行颜色、统计；CSV 导入/导出。
+- **画板**：矩形、菱形、椭圆、箭头、直线、自由绘制、文字、便签、分区、图片、橡皮擦；选择/移动/缩放手柄；双指缩放平移；样式（线条色/填充色/线宽/字号）；撤销重做；Excalidraw 导入导出。
+- **日历与每日**：月历、活动与提醒、系统通知、每日一句/一篇、随机打开。
+- **组织**：多级真实文件夹、拖动式排序入口（上移/下移/移动）、收藏/评分/最近阅读、全文搜索、重复文档检查、回收站。
+- **安全与同步**：AES-256-GCM 文档/文件夹加密；Android Keystore 保护设置密钥；`.qnbackup` 备份恢复；WebDAV / S3（SigV4）上传、下载、双向合并与覆盖；OpenAI 兼容 AI 助手与 SKILL.md 技能。
+- **适配**：竖屏/横屏、手机/平板宽度自适应；48dp 触控目标；浅色/深色/跟随系统；4 套文档主题、侧栏颜色、图标色开关与字号调节。
+- **图标与品牌**：启动图标与欢迎页/侧栏品牌标识使用原版 `app-icon.png`；界面导航、编辑器工具栏与画板工具栏均使用 Windows 原版 SVG 图标转换的 VectorDrawable（`scripts/convert_windows_icons.py`），不再使用 Material 图标。
+
+## GitHub 发布
+
+- 仓库：<https://github.com/Luziboo-Code/QuietNext-Android-Native>
+- 下载：<https://github.com/Luziboo-Code/QuietNext-Android-Native/releases/latest>
+
+## 构建
+
+构建需要 JDK 17、Android SDK（Platform 35、Build-Tools 35.0.0）与 Gradle 8.9；`local.properties` 中的 `sdk.dir` 指向本机 SDK。
+
+```powershell
+$env:JAVA_HOME = '<JDK 17 路径>'
+$env:ANDROID_HOME = '<Android SDK 路径>'
+$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+
+# 单元测试
+.\gradlew.bat :app:testDebugUnitTest --console=plain
+
+# Debug APK
+.\gradlew.bat :app:assembleDebug --console=plain
+
+# 签名 Release APK（使用被忽略的 keystore.properties）
+.\gradlew.bat :app:assembleRelease --console=plain
+```
+
+输出：
+
+- Debug：`app/build/outputs/apk/debug/app-debug.apk`
+- Release：`app/build/outputs/apk/release/app-release.apk`
+- 已复制发布包：`dist/QuietNext-Android-1.0.0-release.apk`
+
+Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `quietnext`），凭据保存在 `keystore.properties`；两者均不会提交到 Git，请妥善保存，后续更新必须使用同一密钥签名。
+
+## 安装与测试
+
+```powershell
+adb devices -l
+adb install -r 'dist\QuietNext-Android-1.0.0-release.apk'
+adb shell am start -n com.quietnext.android/com.quietnext.android.MainActivity
+```
+
+已在 MuMu Android 15 模拟器（Android 15、900×1600、320dpi）完成竖屏/横屏与核心页面回归。
+
+## 数据与隐私
+
+- 资料库位于应用私有目录 `files/QuietNext`（数据库、附件、备份、技能文件）；卸载应用会删除这些数据。
+- 请定期在 **设置 › 文档库 › 导出资料库备份** 保存 `.qnbackup`。
+- 网络仅在用户主动使用 AI、同步或网页书签抓取时发起；没有账号、广告、分析或遥测 SDK。
+- 权限：`INTERNET`、`POST_NOTIFICATIONS`（日历提醒）、`RECEIVE_BOOT_COMPLETED`（重启恢复提醒）。不申请存储权限，导入导出通过系统文件选择器。
+
+## 已知限制
+
+- 界面仅简体中文（设置与欢迎页已标注；多语言为后续计划）。
+- 富文本为 Markdown 块编辑 + 渲染阅读模式，非逐段内联样式编辑。
+- LaTeX 公式以可读文本呈现，未集成完整排版引擎。
+- Office 预览依赖外部应用；PDF 仅预览第一页。
+- 同步以整个资料库归档为单位，自动同步仅在应用进程存活期间每 5 分钟检查；WebDAV/S3 未用真实服务端完成在线验证。
+- AI 需用户填入自己的 OpenAI 兼容接口、模型与密钥；未做真实凭据验证。
+- 画板为 Excalidraw 兼容子集，复杂分组、绑定箭头等高级特性不保证无损往返。
+- 自定义 CSS 主题文件导入、逐文件同步与完整桌面快捷键映射未实现。
+
+## 文档
+
+- [产品规格](docs/PRODUCT_SPEC.md)
+- [UX / 响应式规范](docs/UX_SPEC.md)
+- [架构与数据设计](docs/ARCHITECTURE.md)
+
+## 参考与许可
+
+功能与界面参考 `C:\Users\96302\Documents\QuietNext-src`（MIT）。部分图标、字体与品牌资源可能受其原始许可约束；本工程用于本地功能实现与验证，再分发前请确认相关资产许可。

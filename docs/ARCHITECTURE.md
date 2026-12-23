@@ -1,0 +1,101 @@
+# 架构与数据设计
+
+## 1. 技术栈
+
+- Kotlin 2.0.21 / AGP 8.7.3 / Gradle 8.9
+- Jetpack Compose（BOM 2024.12.01）+ Material 3 + Navigation Compose 2.8.5
+- Room 2.6.1（KSP 2.0.21-1.0.28）
+- Coil 2.7.0（本地/远程图片）
+- 单 Activity、单 `app` 模块；无 Hilt、无网络框架、无遥测
+
+## 2. 目录
+
+```text
+app/src/main/java/com/quietnext/android/
+  AppContainer.kt / QuietNextApp.kt   依赖容器与初始化（种子资料、通知渠道、自动同步循环）
+  MainActivity.kt                      edge-to-edge 入口
+  core/ Theme.kt, CommonUi.kt          设计系统、颜色/排版、通用组件
+  data/
+    Models.kt, AppDatabase.kt          Room 实体与 DAO
+    QuietRepository.kt                 文档/文件夹/搜索/历史/评论/加密/备份/事件/导入
+    Crypto.kt                          AES-256-GCM + PBKDF2
+    SecureSecretStore.kt               Android Keystore 加密设置密钥
+    SettingsStore.kt                   SharedPreferences + StateFlow
+    AppPaths.kt                        files/QuietNext 路径与 SAF 资产复制
+    MarkdownParser.kt                  Markdown 块/内联解析、HTML 导出、每日选择
+    TableCodec.kt                      多维表格模型、JSON、筛选/排序/分组/统计、CSV
+    BoardCodec.kt                      画板模型、JSON、Excalidraw 往返
+    BackupCodec.kt                     .qnbackup ZIP、合并与冲突
+    RemoteStorage.kt                   WebDAV、S3 SigV4、SyncManager
+    AwsV4Signer.kt                     AWS Signature V4
+    AiClient.kt                        OpenAI 兼容 Chat Completions、自动续写、技能提示
+    ExportManager.kt / PdfExporter.kt  导出 MD/HTML/TXT/PDF/CSV/Excalidraw、系统打印
+    ImportUtils.kt / BookmarkFetcher.kt 导入转换与网页书签抓取
+  reminder/Reminder.kt                 AlarmManager 调度、通知、开机恢复
+  ui/                                  Compose 页面与 ViewModel
+docs/                                  产品、UX、架构文档
+```
+
+## 3. 状态与数据流
+
+- 主页：`HomeViewModel` 持有列表 Flow 与 UI 状态（当前文件夹、标签、视图、排序、展开、批量选择）；一次性导航/提示事件通过 `SharedFlow<HomeEvent>`。
+- 编辑/表格/画板：各自 ViewModel 持有草稿/模型、保存状态与撤销栈，`StateFlow` 暴露文档/模型；保存统一经 `QuietRepository.saveDocument(..., snapshot=...)`。
+- 页面级单次操作（移动、加密、导入、导出）由 Composable 协程调用 Repository / Manager 或 ViewModel 的挂起函数；跨页面跳转由 Navigation Compose 处理。
+- 写操作在 `Dispatchers.IO` 的仓库挂起函数中执行；Room 多表变更加事务。
+
+## 4. 持久化
+
+### Room 表（version 1）
+
+| 表 | 关键字段 |
+|---|---|
+| `folders` | id, name, parentId, sortOrder, locked, lockVerifier |
+| `documents` | id, title, folderId, parentId, kind, content, icon, cover, favorite, pinned, rating, createdAt, updatedAt, lastOpenedAt, deletedAt, encrypted, excerpt, wordCount, reminderAt |
+| `comments` | id, documentId, quote, body, createdAt |
+| `versions` | id, documentId, title, content, label, createdAt |
+| `events` | id, title, note, startAt, endAt, allDay, reminderAt, documentId, color, completed |
+| `templates` | id, name, content |
+| `ai_messages` | id, documentId, role, content, createdAt |
+
+- 文档 `kind`: `DOC` / `MARKDOWN`（Markdown 正文）、`TABLE`（多维表格 JSON）、`BOARD`（画板 JSON 或 Excalidraw 兼容 JSON）。
+- 附件与导入资源保存于应用私有 `files/QuietNext/assets`；备份保存在 `files/QuietNext/backups`。
+- 卸载应用会删除 Room 数据库和 `files/QuietNext` 私有目录；因此应用提供 `.qnbackup` 导出/恢复。
+- 暂未提供 Room 迁移，因为 schema v1 为初始版本；未来变更必须新增 Migration，不要使用 destructive migration。
+
+### 备份格式 `.qnbackup`
+
+ZIP 文件：
+
+- `manifest.json`：`format=quietnext-backup`, `version=1`, `exportedAt`，以及 folders、documents、comments、versions、events、templates、aiMessages 数组。
+- `assets/<相对名>`：附件原文件。
+
+导入校验：ZIP 条目上限（总 512MB/条目 128MB）、资产文件名禁止路径穿越、版本 ≤1；先自动写本地 pre-restore 备份；校验并清理失效引用；Room 事务清空并写入；资产先写 staging 再替换。错误不会静默覆盖当前资料库。
+
+### 加密
+
+- 文档内容与历史版本：AES-256-GCM，PBKDF2WithHmacSHA256（120k 迭代，随机 16B 盐，12B IV），格式 `QN1:<b64 salt>:<b64 iv>:<b64 cipher>`。
+- 历史版本与正文同步加密/解密；失败密码抛出 AEAD 错误。
+- 文件夹：对子树内所有未加密文档/版本加密，写 `lockVerifier = encrypt("quietnext-folder-check-v1", password)`；解锁校验后批量解密并清锁。若子树存在已加密文档则拒绝整夹加密，防止混合密码。
+- 设置密钥（统一密码、AI 密钥、同步凭据）：Android Keystore AES/GCM 加密后存 SharedPreferences（`KS1:` 前缀），不写日志、不入源码。
+
+## 5. 同步
+
+- 远端对象：`<prefix>/quietnext-backup.zip`，内容为整个资料库归档。
+- WebDAV：Basic Auth（用户名/密码），MKCOL 确保前缀目录，PUT/GET。
+- S3：HTTP PUT/GET 单对象，AWS Signature V4（host、x-amz-content-sha256、x-amz-date、Authorization），支持自定义 endpoint / MinIO / region / bucket。
+- 双向合并：按实体 ID 合并；文档比较 `updatedAt` 与 `syncLastAt`；冲突策略：
+  - 保留双方：双方自上次同步后都变更且未删除时，保留本地并生成「（冲突副本）」；
+  - 以本机为准 / 以云端为准 / 较新者优先。
+- 覆盖云端/本地与下载操作前确认；导入前自动在应用 backup 目录写当前本地归档。
+- 自动同步：应用进程存活期间，每分钟检查一次；启用且距上次同步 ≥5 分钟时执行双向同步。
+
+## 6. AI 与提醒
+
+- AI：`AiClient` 使用 `HttpURLConnection` 调用 `${endpoint}/chat/completions`，非流式；`finish_reason=length` 时最多自动续写 2 次。可注入资料库 `skills/*.md` 内容到系统提示。失败信息显示在面板，不记录密钥。
+- 提醒：`AlarmManager`（能精确调度时使用 `setExactAndAllowWhileIdle`，否则 `setAndAllowWhileIdle`）+ `PendingIntent`；`ReminderReceiver` 发通知并点击打开日历；`BootReceiver` 在重启/应用更新后重排；Android 13+ 通知权限在用户操作时请求。
+
+## 7. 测试
+
+- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`（共 23 项）。
+- 运行：`:app:testDebugUnitTest`。
+- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。真实 WebDAV/S3 服务器与真实 AI 密钥未配置，因此未做端到端在线验证。
