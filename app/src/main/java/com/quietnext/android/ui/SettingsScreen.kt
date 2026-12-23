@@ -78,7 +78,6 @@ import com.quietnext.android.data.DuplicateGroup
 import com.quietnext.android.data.FolderEntity
 import com.quietnext.android.data.RemoteBackupMissingException
 import com.quietnext.android.data.SyncAction
-import com.quietnext.android.data.syncObjectKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -121,7 +120,8 @@ fun SettingsScreen(
     var restoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var restoreBusy by remember { mutableStateOf(false) }
     var confirmSyncAction by remember { mutableStateOf<SyncAction?>(null) }
-    var syncBusy by remember { mutableStateOf(false) }
+    val syncState by container.syncCoordinator.state.collectAsStateWithLifecycle()
+    var lastSyncNonce by remember { mutableStateOf(container.syncCoordinator.state.value.nonce) }
 
     var aiEndpoint by remember { mutableStateOf(settings.aiEndpoint) }
     var aiModel by remember { mutableStateOf(settings.aiModel) }
@@ -132,7 +132,6 @@ fun SettingsScreen(
     var skills by remember { mutableStateOf(repository.skillNames()) }
 
     var syncProvider by remember { mutableStateOf(settings.syncProvider) }
-    var syncFormat by remember { mutableStateOf(settings.syncFormat) }
     var syncUrl by remember { mutableStateOf(settings.syncUrl) }
     var syncBucket by remember { mutableStateOf(settings.syncBucket) }
     var syncRegion by remember { mutableStateOf(settings.syncRegion) }
@@ -195,7 +194,6 @@ fun SettingsScreen(
         settingsStore.update { current ->
             current.copy(
                 syncProvider = syncProvider,
-                syncFormat = syncFormat,
                 syncUrl = syncUrl.trim(),
                 syncBucket = syncBucket.trim(),
                 syncRegion = syncRegion.trim(),
@@ -209,27 +207,25 @@ fun SettingsScreen(
     }
 
     fun launchSync(action: SyncAction) {
-        if (syncBusy) return
         persistSyncConfig()
-        syncBusy = true
-        scope.launch {
-            val result = runCatching { container.syncManager.sync(action) }
-            syncBusy = false
-            val failure = result.exceptionOrNull()
-            if (failure is RemoteBackupMissingException) {
-                val outcome = snackbar.showSnackbar(
-                    message = failure.message ?: "云端还没有 QuietNext 备份",
-                    actionLabel = "上传本地",
-                    withDismissAction = true,
-                )
-                if (outcome == androidx.compose.material3.SnackbarResult.ActionPerformed) {
-                    launchSync(SyncAction.UPLOAD)
-                }
-            } else if (failure != null) {
-                snackbar.showSnackbar("同步失败：${failure.message ?: "未知错误"}")
-            } else {
-                snackbar.showSnackbar(result.getOrThrow().message)
+        container.syncCoordinator.request(action)
+    }
+
+    LaunchedEffect(syncState.nonce) {
+        if (syncState.nonce <= lastSyncNonce) return@LaunchedEffect
+        lastSyncNonce = syncState.nonce
+        val message = syncState.message ?: return@LaunchedEffect
+        if (syncState.missingBackup) {
+            val outcome = snackbar.showSnackbar(
+                message = message,
+                actionLabel = "上传本地",
+                withDismissAction = true,
+            )
+            if (outcome == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                container.syncCoordinator.request(SyncAction.UPLOAD)
             }
+        } else {
+            snackbar.showSnackbar(message)
         }
     }
 
@@ -262,7 +258,7 @@ fun SettingsScreen(
         }
     }
 
-    val canSync = syncProvider != "none" && !syncBusy
+    val canSync = syncProvider != "none" && !syncState.busy
 
     Box(modifier = Modifier.fillMaxSize().background(colors.page)) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -603,18 +599,10 @@ fun SettingsScreen(
                 item(key = "sync") {
                     SettingsSection("同步") {
                         Text(
-                            "通过 WebDAV 或 S3 兼容存储同步资料库。Windows 兼容模式直接读写桌面版的云端逐文件目录；Android 归档模式使用旧版整库 quietnext-backup.zip。",
+                            "通过 WebDAV 或 S3 兼容存储，直接与 Windows 桌面版共用云端逐文件目录（.xml / .md / .excalidraw、.assets、.quiet/index.json、.quietnext-sync/manifest.json）。",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.secondaryText,
                         )
-                        Text("同步格式", style = androidx.compose.material3.MaterialTheme.typography.labelLarge, color = colors.secondaryText)
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            ChoiceChip("Windows 兼容（逐文件）", syncFormat != "archive") { syncFormat = "windows" }
-                            ChoiceChip("Android 归档（旧版）", syncFormat == "archive") { syncFormat = "archive" }
-                        }
                         Text("存储方式", style = androidx.compose.material3.MaterialTheme.typography.labelLarge, color = colors.secondaryText)
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -639,26 +627,16 @@ fun SettingsScreen(
                                 color = colors.secondaryText,
                             )
                             if (syncProvider == "s3" && syncBucket.isNotBlank()) {
-                                val label = if (syncFormat == "archive") {
-                                    "远端归档：s3://${syncBucket.trim().trim('/')}/${syncObjectKey(syncPrefix)}"
-                                } else {
-                                    val prefix = syncPrefix.trim().trim('/')
-                                    "Windows 云端目录：s3://${syncBucket.trim().trim('/')}/${if (prefix.isEmpty()) "" else "$prefix/"}"
-                                }
+                                val prefix = syncPrefix.trim().trim('/')
                                 Text(
-                                    label,
+                                    "Windows 云端目录：s3://${syncBucket.trim().trim('/')}/${if (prefix.isEmpty()) "" else "$prefix/"}",
                                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                     color = colors.tertiaryText,
                                 )
                             }
                             if (syncProvider == "webdav" && syncUrl.isNotBlank()) {
-                                val label = if (syncFormat == "archive") {
-                                    "远端归档：${syncUrl.trim().trimEnd('/')}/${syncObjectKey(syncPrefix)}"
-                                } else {
-                                    "Windows 云端目录：${syncUrl.trim().trimEnd('/')}/"
-                                }
                                 Text(
-                                    label,
+                                    "Windows 云端目录：${syncUrl.trim().trimEnd('/')}/",
                                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                     color = colors.tertiaryText,
                                 )
@@ -699,16 +677,11 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
                             )
-                            if (syncFormat == "archive" || syncProvider == "s3") {
+                            if (syncProvider == "s3") {
                                 OutlinedTextField(
                                     value = syncPrefix,
                                     onValueChange = { syncPrefix = it },
-                                    label = {
-                                        Text(
-                                            if (syncFormat == "archive") "远端目录前缀（默认 QuietNext）"
-                                            else "远端目录前缀（与 Windows 版一致，留空为根目录）",
-                                        )
-                                    },
+                                    label = { Text("远端目录前缀（与 Windows 版一致，留空为根目录）") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(10.dp),
@@ -730,21 +703,28 @@ fun SettingsScreen(
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-                                    syncAuto = !syncAuto
-                                    settingsStore.update { it.copy(syncAuto = syncAuto) }
+                                    val checked = !syncAuto
+                                    syncAuto = checked
+                                    persistSyncConfig()
+                                    if (checked && syncProvider != "none") {
+                                        container.syncCoordinator.request(SyncAction.BIDIRECTIONAL)
+                                    }
                                 },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                                     Checkbox(checked = syncAuto, onCheckedChange = { checked ->
                                         syncAuto = checked
-                                        settingsStore.update { it.copy(syncAuto = checked) }
+                                        persistSyncConfig()
+                                        if (checked && syncProvider != "none") {
+                                            container.syncCoordinator.request(SyncAction.BIDIRECTIONAL)
+                                        }
                                     }, modifier = Modifier.size(36.dp))
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("每 5 分钟自动同步", style = androidx.compose.material3.MaterialTheme.typography.bodyLarge, color = colors.text)
                                     Text(
-                                        "仅在应用运行期间生效，自动执行双向同步并使用上面的冲突策略",
+                                        "应用进程运行期间（包括返回主页或切到后台）自动双向同步；勾选后立即执行一次，并使用上面的冲突策略",
                                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                         color = colors.secondaryText,
                                     )
@@ -782,7 +762,7 @@ fun SettingsScreen(
                                 )
                             }
                             QTextButton(
-                                text = if (syncBusy) "同步中…" else "双向同步（合并）",
+                                text = if (syncState.busy) "同步中…" else "双向同步（合并）",
                                 onClick = {
                                     persistSyncConfig()
                                     launchSync(SyncAction.BIDIRECTIONAL)
@@ -819,17 +799,19 @@ fun SettingsScreen(
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.secondaryText,
                         )
+                        syncState.message?.let { message ->
+                            Text(
+                                "最近结果：$message",
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                color = if (syncState.failed) colors.danger else colors.secondaryText,
+                            )
+                        }
                         Text(
-                            if (syncFormat != "archive") {
-                                "Windows 兼容模式直接读写桌面版云端目录（.xml / .md / .excalidraw、.assets、.quiet/index.json、.quietnext-sync/manifest.json）。\n" +
-                                    "首次同步：云端已有 Windows 文档可点「下载云端」合并或「覆盖本地」拉取；云端为空可点「双向同步（合并）」或「上传本地」。\n" +
-                                    "Android 数据表与加密文档暂不参与 Windows 兼容同步，会保留在本机/云端但被跳过。\n" +
-                                    "覆盖云端会按本机资料库重建云端文档与清单；覆盖本地会替换本机资料库（先自动备份）。"
-                            } else {
-                                "Android 归档模式使用整库 quietnext-backup.zip，与 Windows 桌面版逐文件同步目录不互通。\n" +
-                                    "首次同步请使用「双向同步（合并）」或「上传本地」；云端尚无备份时，「下载云端」会提示并可一键上传本地。\n" +
-                                    "覆盖云端会用本机整个资料库替换远端内容；覆盖本地与下载会用云端内容替换本机。覆盖本地前会先在应用备份目录保存本机备份，且所有覆盖操作都会再次确认。"
-                            },
+                            "直接读写桌面版云端目录（.xml / .md / .excalidraw、.assets、.quiet/index.json、.quietnext-sync/manifest.json）。\n" +
+                                "首次同步：云端已有 Windows 文档可点「下载云端」合并，或点「覆盖本地」拉取；云端为空可点「双向同步（合并）」或「上传本地」。\n" +
+                                "同步在应用级后台作用域执行：点击同步后返回主页或切到后台仍会继续完成；自动同步每 5 分钟在应用进程运行期间执行。\n" +
+                                "Android 数据表与加密文档暂不参与同步，会保留在本机/云端但被跳过。\n" +
+                                "覆盖云端会按本机资料库重建云端文档与清单；覆盖本地会替换本机资料库（先自动备份）。",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.tertiaryText,
                         )
@@ -1039,33 +1021,17 @@ fun SettingsScreen(
     }
 
     confirmSyncAction?.let { action ->
-        val windowsMode = syncFormat != "archive"
         val (title, message) = when (action) {
-            SyncAction.OVERWRITE_REMOTE -> "覆盖云端" to if (windowsMode) {
+            SyncAction.OVERWRITE_REMOTE -> "覆盖云端" to
                 "将用本机文档/文件夹/附件重建 Windows 云端同步目录并更新索引与清单；云端原有的其他受管文档会被移除，是否继续？"
-            } else {
-                "将把本机整个资料库上传并替换远端内容。云端原有内容会被覆盖，是否继续？"
-            }
-            SyncAction.OVERWRITE_LOCAL -> "用云端覆盖本地" to if (windowsMode) {
+            SyncAction.OVERWRITE_LOCAL -> "用云端覆盖本地" to
                 "将用 Windows 云端目录替换本机资料库的文档、文件夹与附件。本机原资料会先自动备份到应用备份目录，是否继续？"
-            } else {
-                "将从远端下载资料库并替换本机内容。本机原资料会先自动备份到应用备份目录，是否继续？"
-            }
-            SyncAction.DOWNLOAD -> "下载云端" to if (windowsMode) {
+            SyncAction.DOWNLOAD -> "下载云端" to
                 "将从 Windows 云端目录读取文档并更新本机资料库（不删除本机独有文档，同 ID 文档以云端为准）。是否继续？"
-            } else {
-                "将从远端下载资料库并替换本机内容。本机原资料会先自动备份到应用备份目录，是否继续？"
-            }
-            SyncAction.UPLOAD -> "上传本地" to if (windowsMode) {
+            SyncAction.UPLOAD -> "上传本地" to
                 "将把本机资料库文档、文件夹与附件写入 Windows 云端同步目录并更新索引与清单。"
-            } else {
-                "将把本机资料库上传到远端。"
-            }
-            SyncAction.BIDIRECTIONAL -> "双向同步" to if (windowsMode) {
+            SyncAction.BIDIRECTIONAL -> "双向同步" to
                 "将按 Windows 兼容目录格式双向合并本机与云端的文档、文件夹与附件。"
-            } else {
-                "将合并本机与远端资料库。"
-            }
         }
         ConfirmDialog(
             title = title,

@@ -8,6 +8,7 @@ import com.quietnext.android.data.AppPaths
 import com.quietnext.android.data.ExportManager
 import com.quietnext.android.data.QuietRepository
 import com.quietnext.android.data.SettingsStore
+import com.quietnext.android.data.SyncCoordinator
 import com.quietnext.android.data.SyncManager
 import com.quietnext.android.reminder.ReminderScheduler
 import kotlinx.coroutines.CoroutineScope
@@ -26,14 +27,15 @@ class AppContainer(private val application: Application) {
     val settingsStore: SettingsStore = SettingsStore(application)
     val repository: QuietRepository = QuietRepository(application, database, paths, settingsStore)
     val aiClient: AiClient = AiClient(paths)
-    val syncManager: SyncManager = SyncManager(repository, settingsStore)
-    val exportManager: ExportManager = ExportManager(application)
     val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
+    val syncManager: SyncManager = SyncManager(repository, settingsStore)
+    val syncCoordinator: SyncCoordinator = SyncCoordinator(syncManager, settingsStore, applicationScope)
+    val exportManager: ExportManager = ExportManager(application)
     init {
         applicationScope.launch {
             runCatching { repository.seedIfNeeded() }
         }
+        syncCoordinator.startAutoSync()
     }
 }
 

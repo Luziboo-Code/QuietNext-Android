@@ -3,7 +3,7 @@
 本地优先、离线可用的 Android 多维笔记与知识库，参照 QuietNext Windows 版的功能与视觉设计实现。
 
 - **应用 ID**：`com.quietnext.android`
-- **版本**：1.1.0
+- **版本**：1.1.1
 - **最低系统**：Android 8.0（API 26）；`compileSdk/targetSdk = 35`
 - **技术栈**：Kotlin、Jetpack Compose、Material 3、Room、Navigation Compose、Coil
 
@@ -14,7 +14,7 @@
 - **画板**：矩形、菱形、椭圆、箭头、直线、自由绘制、文字、便签、分区、图片、橡皮擦；选择/移动/缩放手柄；双指缩放平移；样式（线条色/填充色/线宽/字号）；撤销重做；Excalidraw 导入导出。
 - **日历与每日**：月历、活动与提醒、系统通知、每日一句/一篇、随机打开。
 - **组织**：多级真实文件夹、拖动式排序入口（上移/下移/移动）、收藏/评分/最近阅读、全文搜索、重复文档检查、回收站。
-- **安全与同步**：AES-256-GCM 文档/文件夹加密；Android Keystore 保护设置密钥；`.qnbackup` 备份恢复；WebDAV / S3（SigV4，path-style 与 AWS 虚拟主机风格）支持两种同步格式：默认 **Windows 兼容逐文件同步**，直接读写桌面版云端目录（`.xml` DocxXML / `.md` / `.excalidraw`、`.assets`、`.quiet/index.json`、`.quietnext-sync/manifest.json`），以及旧版 Android 整库归档 `quietnext-backup.zip`；支持自建 `http://` / `https://` 端点（公网建议 HTTPS）；OpenAI 兼容 AI 助手与 SKILL.md 技能。
+- **安全与同步**：AES-256-GCM 文档/文件夹加密；Android Keystore 保护设置密钥；`.qnbackup` 本地备份恢复；WebDAV / S3（SigV4，path-style 与 AWS 虚拟主机风格）**Windows 兼容逐文件同步**，直接读写桌面版云端目录（`.xml` DocxXML / `.md` / `.excalidraw`、`.assets`、`.quiet/index.json`、`.quietnext-sync/manifest.json`）；支持自建 `http://` / `https://` 端点（公网建议 HTTPS）；支持返回主页/切到后台继续同步与应用级自动同步；OpenAI 兼容 AI 助手与 SKILL.md 技能。
 - **适配**：竖屏/横屏、手机/平板宽度自适应；48dp 触控目标；浅色/深色/跟随系统；4 套文档主题、侧栏颜色、图标色开关与字号调节。
 - **图标与品牌**：启动图标与欢迎页/侧栏品牌标识使用原版 `app-icon.png`；界面导航、编辑器工具栏与画板工具栏均使用 Windows 原版 SVG 图标转换的 VectorDrawable（`scripts/convert_windows_icons.py`），不再使用 Material 图标。
 
@@ -46,7 +46,7 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 
 - Debug：`app/build/outputs/apk/debug/app-debug.apk`
 - Release：`app/build/outputs/apk/release/app-release.apk`
-- 已复制发布包：`dist/QuietNext-Android-1.1.0-release.apk`
+- 已复制发布包：`dist/QuietNext-Android-1.1.1-release.apk`
 
 Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `quietnext`），凭据保存在 `keystore.properties`；两者均不会提交到 Git，请妥善保存，后续更新必须使用同一密钥签名。
 
@@ -54,7 +54,7 @@ Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `q
 
 ```powershell
 adb devices -l
-adb install -r 'dist\QuietNext-Android-1.1.0-release.apk'
+adb install -r 'dist\QuietNext-Android-1.1.1-release.apk'
 adb shell am start -n com.quietnext.android/com.quietnext.android.MainActivity
 ```
 
@@ -73,7 +73,7 @@ adb shell am start -n com.quietnext.android/com.quietnext.android.MainActivity
 - 富文本为 Markdown 块编辑 + 渲染阅读模式，非逐段内联样式编辑。
 - LaTeX 公式以可读文本呈现，未集成完整排版引擎。
 - Office 预览依赖外部应用；PDF 仅预览第一页。
-- 同步默认使用 Windows 兼容逐文件模式，支持与桌面版共用的 `.xml`/`.md`/`.excalidraw`、文件夹、`.assets`、`.quiet/index.json` 与 `.quietnext-sync/manifest.json`；其他云端文件（包括 Windows `.sqlite` 数据表）原样保留。Android 数据表与加密文档不参与 Windows 兼容同步；XML 中的内嵌画板/数据表在 Android 以占位提示显示，Android 编辑后的 XML 会按标准 DocxXML 重新序列化（常用块与样式保留，复杂桌面特效可能简化）。旧版 Android 归档模式仍可在设置中选择，但使用 `quietnext-backup.zip` 整库归档，与 Windows 云端目录不互通。自动同步仅在应用进程存活期间每 5 分钟检查；已用原版示例库与本地 HTTP S3 兼容模拟服务验证 Windows 兼容双向同步，未针对真实云厂商账号做端到端验证。
+- 同步仅提供 Windows 兼容逐文件模式，读写与桌面版共用的 `.xml`/`.md`/`.excalidraw`、文件夹、`.assets`、`.quiet/index.json` 与 `.quietnext-sync/manifest.json`；其他云端文件（包括 Windows `.sqlite` 数据表）原样保留。Android 数据表与加密文档不参与同步；XML 中的内嵌画板/数据表在 Android 以占位提示显示，Android 编辑后的 XML 会按标准 DocxXML 重新序列化（常用块与样式保留，复杂桌面特效可能简化）。同步与自动同步在应用级后台作用域执行，返回主页或切到后台（应用进程存活期间）仍会继续；自动同步每 5 分钟执行，启用时立即执行一次。已用原版示例库与本地 HTTP S3 兼容模拟服务验证双向同步，未针对真实云厂商账号做端到端验证。
 - AI 需用户填入自己的 OpenAI 兼容接口、模型与密钥；未做真实凭据验证。
 - 画板为 Excalidraw 兼容子集，复杂分组、绑定箭头等高级特性不保证无损往返。
 - 自定义 CSS 主题文件导入、逐文件同步与完整桌面快捷键映射未实现。

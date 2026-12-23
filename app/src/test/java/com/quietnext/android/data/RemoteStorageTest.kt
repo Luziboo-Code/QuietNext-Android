@@ -28,14 +28,8 @@ class RemoteStorageTest {
     }
 
     @Test
-    fun syncObjectKeyUsesConfiguredPrefixAndDefault() {
-        assertEquals("quietnext/quietnext-backup.zip", syncObjectKey(" /quietnext/ "))
-        assertEquals("QuietNext/quietnext-backup.zip", syncObjectKey("   "))
-    }
-
-    @Test
     fun s3TargetUsesPathStyleForCustomEndpoint() {
-        val target = s3Target("http://10.0.2.2:18080/", "qn-test", "QuietNext")
+        val target = s3TargetForKey("http://10.0.2.2:18080/", "qn-test", "QuietNext/quietnext-backup.zip")
         assertEquals("http://10.0.2.2:18080/qn-test/QuietNext/quietnext-backup.zip", target.url)
         assertEquals("10.0.2.2:18080", target.host)
         assertEquals("/qn-test/QuietNext/quietnext-backup.zip", target.canonicalUri)
@@ -43,7 +37,7 @@ class RemoteStorageTest {
 
     @Test
     fun s3TargetUsesVirtualHostForAwsEndpoints() {
-        val target = s3Target("https://s3.us-east-1.amazonaws.com", "my-bucket", "QuietNext")
+        val target = s3TargetForKey("https://s3.us-east-1.amazonaws.com", "my-bucket", "QuietNext/quietnext-backup.zip")
         assertEquals("https://my-bucket.s3.us-east-1.amazonaws.com/QuietNext/quietnext-backup.zip", target.url)
         assertEquals("my-bucket.s3.us-east-1.amazonaws.com", target.host)
         assertEquals("/QuietNext/quietnext-backup.zip", target.canonicalUri)
@@ -51,7 +45,7 @@ class RemoteStorageTest {
 
     @Test
     fun s3TargetUsesVirtualHostForAwsChinaEndpoints() {
-        val target = s3Target("https://s3.cn-north-1.amazonaws.com.cn", "my-bucket", "quietnext")
+        val target = s3TargetForKey("https://s3.cn-north-1.amazonaws.com.cn", "my-bucket", "quietnext/quietnext-backup.zip")
         assertEquals("https://my-bucket.s3.cn-north-1.amazonaws.com.cn/quietnext/quietnext-backup.zip", target.url)
         assertEquals("my-bucket.s3.cn-north-1.amazonaws.com.cn", target.host)
     }

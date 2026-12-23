@@ -84,19 +84,6 @@ fun QuietNextRoot(
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (isActive) {
-            val current = container.settingsStore.settings.value
-            val interval = 5 * 60 * 1000L
-            if (current.syncAuto && current.syncProvider != "none" &&
-                System.currentTimeMillis() - current.syncLastAt >= interval
-            ) {
-                runCatching { container.syncManager.sync(SyncAction.BIDIRECTIONAL) }
-            }
-            delay(60 * 1000L)
-        }
-    }
-
     QuietNextTheme(settings) {
         Surface(modifier = Modifier.fillMaxSize(), color = androidx.compose.material3.MaterialTheme.colorScheme.background) {
             NavHost(

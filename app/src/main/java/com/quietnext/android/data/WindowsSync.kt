@@ -695,6 +695,7 @@ class WindowsSyncManager(
             assets = assetMap.localToCloud,
         )
         saveState(newState)
+        settingsStore.update { it.copy(syncLastAt = now) }
 
         val skipped = skippedLocalCount + remote.skippedCount
         val suffixParts = mutableListOf<String>()
@@ -806,6 +807,7 @@ class WindowsSyncManager(
                 ?: WindowsFormat.safeFileName(folder.name)
         }
         val newState = StoredState(now, docsState, folderState, assetMap.localToCloud)
+        settingsStore.update { it.copy(syncLastAt = now) }
         val skipped = remote.skippedCount
         val suffix = if (skipped > 0) "；跳过 $skipped 个 Windows 数据表文件" else ""
         val report = SyncReport(
