@@ -22,12 +22,13 @@ data class AppSettings(
     val aiKey: String = "",
     val unifiedPassword: String = "",
     val syncProvider: String = "none",
+    val syncFormat: String = "windows",
     val syncUrl: String = "",
     val syncBucket: String = "",
     val syncRegion: String = "us-east-1",
     val syncAccessKey: String = "",
     val syncSecretKey: String = "",
-    val syncPrefix: String = "QuietNext",
+    val syncPrefix: String = "",
     val syncAuto: Boolean = false,
     val syncConflict: String = "keepBoth",
     val syncLastAt: Long = 0L,
@@ -74,6 +75,7 @@ class SettingsStore(private val context: Context) {
             aiKey = secure.decrypt(prefs.getString("aiKey", "") ?: ""),
             unifiedPassword = secure.decrypt(prefs.getString("unifiedPassword", "") ?: ""),
             syncProvider = prefs.getString("syncProvider", defaults.syncProvider) ?: defaults.syncProvider,
+            syncFormat = prefs.getString("syncFormat", defaults.syncFormat) ?: defaults.syncFormat,
             syncUrl = prefs.getString("syncUrl", defaults.syncUrl) ?: defaults.syncUrl,
             syncBucket = prefs.getString("syncBucket", defaults.syncBucket) ?: defaults.syncBucket,
             syncRegion = prefs.getString("syncRegion", defaults.syncRegion) ?: defaults.syncRegion,
@@ -106,6 +108,7 @@ class SettingsStore(private val context: Context) {
             .putString("aiKey", secure.encrypt(value.aiKey))
             .putString("unifiedPassword", secure.encrypt(value.unifiedPassword))
             .putString("syncProvider", value.syncProvider)
+            .putString("syncFormat", value.syncFormat)
             .putString("syncUrl", value.syncUrl)
             .putString("syncBucket", value.syncBucket)
             .putString("syncRegion", value.syncRegion)

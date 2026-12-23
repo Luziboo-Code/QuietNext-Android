@@ -1,0 +1,242 @@
+package com.quietnext.android.data
+
+import java.net.HttpURLConnection
+import java.net.URL
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Base64
+
+interface WindowsObjectStore {
+    val label: String
+    fun get(path: String): ByteArray?
+    fun put(path: String, bytes: ByteArray)
+    fun delete(path: String)
+}
+
+private fun encodeRelativePath(path: String): String =
+    path.trim().trimStart('/').split('/').filter { it.isNotBlank() }
+        .joinToString("/") { AwsV4Signer.encodeRfc3986(it) }
+
+private fun readErrorSnippet(connection: HttpURLConnection): String =
+    runCatching { connection.errorStream?.bufferedReader()?.use { it.readText().take(280) }.orEmpty() }
+        .getOrDefault("")
+
+class WindowsWebDavStore(
+    url: String,
+    private val username: String,
+    private val password: String,
+) : WindowsObjectStore {
+    override val label: String = "WebDAV"
+
+    private val base: String = url.trim().trimEnd('/')
+    private val madeDirs = mutableSetOf<String>()
+
+    private fun authHeader(): String? {
+        if (username.isBlank() && password.isBlank()) return null
+        val token = Base64.getEncoder().encodeToString("$username:$password".toByteArray(Charsets.UTF_8))
+        return "Basic $token"
+    }
+
+    private fun open(method: String, path: String): HttpURLConnection {
+        val target = "$base/${encodeRelativePath(path)}"
+        val connection = URL(target).openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.connectTimeout = 20_000
+        connection.readTimeout = 90_000
+        connection.instanceFollowRedirects = false
+        connection.useCaches = false
+        authHeader()?.let { connection.setRequestProperty("Authorization", it) }
+        return connection
+    }
+
+    private fun ensureParent(path: String) {
+        val parts = path.trim().trimStart('/').split('/').dropLast(1).filter { it.isNotBlank() }
+        var current = ""
+        for (part in parts) {
+            current = if (current.isEmpty()) part else "$current/$part"
+            if (!madeDirs.add(current)) continue
+            val connection = open("MKCOL", current)
+            try {
+                val code = connection.responseCode
+                if (code !in 200..299 && code != 405 && code != 409 && code != 301 && code != 302) {
+                    throw RemoteStorageException("WebDAV 创建目录失败（HTTP $code）：${readErrorSnippet(connection)}")
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+    }
+
+    override fun get(path: String): ByteArray? {
+        val connection = open("GET", path)
+        try {
+            val code = connection.responseCode
+            if (code == 404) return null
+            if (code !in 200..299) throw RemoteStorageException("WebDAV 下载失败（HTTP $code）：${readErrorSnippet(connection)}")
+            return connection.inputStream.use { it.readBytes() }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    override fun put(path: String, bytes: ByteArray) {
+        ensureParent(path)
+        val connection = open("PUT", path)
+        try {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty("Content-Length", bytes.size.toString())
+            connection.outputStream.use { it.write(bytes) }
+            val code = connection.responseCode
+            if (code !in 200..299) throw RemoteStorageException("WebDAV 上传失败（HTTP $code）：${readErrorSnippet(connection)}")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    override fun delete(path: String) {
+        val connection = open("DELETE", path)
+        try {
+            val code = connection.responseCode
+            if (code != 404 && code !in 200..299) {
+                throw RemoteStorageException("WebDAV 删除失败（HTTP $code）：${readErrorSnippet(connection)}")
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
+class WindowsS3Store(
+    endpoint: String,
+    bucket: String,
+    private val region: String,
+    private val accessKey: String,
+    private val secretKey: String,
+    rootPrefix: String,
+) : WindowsObjectStore {
+    override val label: String = "S3"
+
+    private val endpoint: String = endpoint
+    private val bucket: String = bucket.trim().trim('/')
+    private val rootPrefix: String = rootPrefix.trim().trim('/')
+
+    private fun fullKey(path: String): String {
+        val clean = path.trim().trimStart('/')
+        return if (rootPrefix.isEmpty()) clean else "$rootPrefix/$clean"
+    }
+
+    private fun request(method: String, path: String, payload: ByteArray?): HttpURLConnection {
+        val target = s3TargetForKey(endpoint, bucket, fullKey(path))
+        val connection = URL(target.url).openConnection() as HttpURLConnection
+        val amzDate = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
+            .withZone(ZoneOffset.UTC)
+            .format(Instant.now())
+        val payloadHash = AwsV4Signer.sha256Hex(payload ?: ByteArray(0))
+        val authorization = AwsV4Signer.sign(
+            method = method,
+            canonicalUri = target.canonicalUri,
+            canonicalQuery = "",
+            host = target.host,
+            payloadHash = payloadHash,
+            amzDate = amzDate,
+            region = region.ifBlank { "us-east-1" },
+            accessKey = accessKey,
+            secretKey = secretKey,
+        )
+        connection.requestMethod = method
+        connection.connectTimeout = 20_000
+        connection.readTimeout = 90_000
+        connection.instanceFollowRedirects = false
+        connection.useCaches = false
+        connection.setRequestProperty("x-amz-date", amzDate)
+        connection.setRequestProperty("x-amz-content-sha256", payloadHash)
+        connection.setRequestProperty("Authorization", authorization)
+        if (payload != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty("Content-Length", payload.size.toString())
+            connection.outputStream.use { it.write(payload) }
+        }
+        return connection
+    }
+
+    override fun get(path: String): ByteArray? {
+        val connection = request("GET", path, null)
+        try {
+            val code = connection.responseCode
+            if (code == 404) {
+                val detail = readErrorSnippet(connection)
+                if (detail.contains("NoSuchBucket", ignoreCase = true)) {
+                    throw RemoteStorageException("S3 存储桶不存在或不可访问：$bucket")
+                }
+                if (detail.contains("AccessDenied", ignoreCase = true)) {
+                    throw RemoteStorageException("S3 访问被拒绝（HTTP 404）：${detail.take(180)}")
+                }
+                return null
+            }
+            if (code !in 200..299) throw RemoteStorageException("S3 下载失败（HTTP $code）：${readErrorSnippet(connection)}")
+            return connection.inputStream.use { it.readBytes() }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    override fun put(path: String, bytes: ByteArray) {
+        val connection = request("PUT", path, bytes)
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) throw RemoteStorageException("S3 上传失败（HTTP $code）：${readErrorSnippet(connection)}")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    override fun delete(path: String) {
+        val connection = request("DELETE", path, null)
+        try {
+            val code = connection.responseCode
+            if (code != 404 && code !in 200..299) {
+                throw RemoteStorageException("S3 删除失败（HTTP $code）：${readErrorSnippet(connection)}")
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
+fun windowsObjectStore(settings: AppSettings): WindowsObjectStore {
+    return when (settings.syncProvider) {
+        "webdav" -> {
+            if (settings.syncUrl.isBlank()) throw RemoteStorageException("请先填写 WebDAV 地址")
+            WindowsWebDavStore(settings.syncUrl, settings.syncAccessKey, settings.syncSecretKey)
+        }
+        "s3" -> {
+            if (settings.syncUrl.isBlank() || settings.syncBucket.isBlank() ||
+                settings.syncAccessKey.isBlank() || settings.syncSecretKey.isBlank()
+            ) {
+                throw RemoteStorageException("请完整填写 S3 地址、存储桶、Access Key 与 Secret Key")
+            }
+            WindowsS3Store(
+                endpoint = settings.syncUrl,
+                bucket = settings.syncBucket,
+                region = settings.syncRegion,
+                accessKey = settings.syncAccessKey,
+                secretKey = settings.syncSecretKey,
+                rootPrefix = settings.syncPrefix,
+            )
+        }
+        else -> throw RemoteStorageException("请先在设置 › 同步中选择 WebDAV 或 S3")
+    }
+}
+
+internal fun windowsRemoteLabel(settings: AppSettings): String {
+    val prefix = settings.syncPrefix.trim().trim('/')
+    val root = if (prefix.isEmpty()) "" else "$prefix/"
+    return when (settings.syncProvider) {
+        "s3" -> "s3://${settings.syncBucket.trim().trim('/')}/$root"
+        "webdav" -> settings.syncUrl.trim().trimEnd('/') + "/"
+        else -> ""
+    }
+}

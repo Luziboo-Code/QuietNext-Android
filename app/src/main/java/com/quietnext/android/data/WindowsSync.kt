@@ -1,0 +1,1251 @@
+package com.quietnext.android.data
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+
+private const val WIN_INDEX = ".quiet/index.json"
+private const val WIN_FORMAT = ".quiet/format.json"
+private const val WIN_MANIFEST = ".quietnext-sync/manifest.json"
+
+private data class WinMeta(
+    val id: String,
+    val created: Long = 0,
+    val modified: Long = 0,
+    val pinned: Boolean = false,
+    val starred: Long = 0,
+    val rating: Int = 0,
+    val order: Long? = null,
+    val rootOrder: Long? = null,
+) {
+    fun canonical(): String =
+        "$id|$created|$modified|$pinned|$starred|$rating|${order ?: ""}|${rootOrder ?: ""}"
+}
+
+private data class RemoteWindowsDoc(
+    val id: String,
+    val path: String,
+    val folderPath: String,
+    val format: WindowsDocFormat,
+    val title: String,
+    val icon: String,
+    val content: String,
+    val rawBytes: ByteArray,
+    val meta: WinMeta,
+    val modifiedMs: Long,
+    val remoteFp: String,
+)
+
+private data class RemoteWindowsFolder(
+    val id: String,
+    val path: String,
+    val parentPath: String?,
+    val name: String,
+    val meta: WinMeta,
+)
+
+private data class RemoteWindowsBundle(
+    val docs: List<RemoteWindowsDoc>,
+    val folders: List<RemoteWindowsFolder>,
+    val assets: Map<String, ByteArray>,
+    val index: JSONObject,
+    val indexBytes: ByteArray?,
+    val manifest: JSONObject?,
+    val manifestFiles: JSONObject,
+    val formatBytes: ByteArray?,
+    val docsById: Map<String, RemoteWindowsDoc>,
+    val indexById: Map<String, String>,
+    val skippedCount: Int,
+    val empty: Boolean,
+)
+
+private data class StoredDocState(
+    val path: String,
+    val localFp: String,
+    val remoteFp: String,
+)
+
+private data class StoredState(
+    val lastSyncAt: Long = 0L,
+    val docs: Map<String, StoredDocState> = emptyMap(),
+    val folders: Map<String, String> = emptyMap(),
+    val assets: Map<String, String> = emptyMap(),
+)
+
+private class AssetMap(initial: Map<String, String>) {
+    val localToCloud = LinkedHashMap<String, String>().apply { putAll(initial) }
+    private val cloudToLocal = LinkedHashMap<String, String>().apply {
+        initial.forEach { (local, cloud) -> put(cloud, local) }
+    }
+
+    fun localFor(cloudPath: String): String {
+        cloudToLocal[cloudPath]?.let { return it }
+        val existingLocal = localToCloud.entries.firstOrNull { it.value == cloudPath }?.key
+        if (existingLocal != null) {
+            cloudToLocal[cloudPath] = existingLocal
+            return existingLocal
+        }
+        val base = cloudPath.substringAfterLast('/').ifBlank { "asset" }
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val stem = base.substringBeforeLast('.', base).take(40)
+        val ext = if (base.contains('.')) "." + base.substringAfterLast('.') else ""
+        val safeExt = ext.replace(Regex("[^A-Za-z0-9._-]"), "").take(12)
+        var local = "win_${sha256Hex(cloudPath).take(12)}_$stem$safeExt"
+        var n = 2
+        while (local in localToCloud) {
+            local = "win_${sha256Hex(cloudPath).take(12)}_$stem${"_$n"}$safeExt"
+            n++
+        }
+        localToCloud[local] = cloudPath
+        cloudToLocal[cloudPath] = local
+        return local
+    }
+
+    fun cloudFor(localName: String): String {
+        localToCloud[localName]?.let { return it }
+        val clean = localName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val cloud = ".assets/$clean"
+        localToCloud[localName] = cloud
+        cloudToLocal[cloud] = localName
+        return cloud
+    }
+}
+
+private data class PlannedLocalDoc(
+    val doc: DocumentEntity,
+    val path: String,
+    val oldPath: String?,
+    val format: WindowsDocFormat,
+    val folderPath: String,
+    val localFp: String,
+)
+
+private data class UploadedRemoteInfo(
+    val path: String,
+    val remoteFp: String,
+)
+
+private data class FinalRemoteDoc(
+    val path: String,
+    val remoteFp: String,
+    val folderPath: String,
+)
+
+class WindowsSyncManager(
+    private val repository: QuietRepository,
+    private val settingsStore: SettingsStore,
+) {
+    private val stateFile: File = File(repository.paths.root, "windows-sync-state.json")
+
+    suspend fun sync(action: SyncAction): SyncReport = withContext(Dispatchers.IO) {
+        val settings = settingsStore.settings.value
+        val store = windowsObjectStore(settings)
+        val label = windowsRemoteLabel(settings)
+        val local = repository.buildArchive()
+        val state = loadState()
+        val assetMap = AssetMap(state.assets)
+        val remote = loadRemote(store, assetMap, state)
+
+        if (remote.empty && (action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL)) {
+            throw RemoteBackupMissingException(
+                "云端还没有 Windows 同步目录：${label}.quietnext-sync/manifest.json（或 .quiet/index.json）",
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        val downloadEnabled = action == SyncAction.DOWNLOAD || action == SyncAction.BIDIRECTIONAL || action == SyncAction.OVERWRITE_LOCAL
+        val uploadEnabled = action == SyncAction.UPLOAD || action == SyncAction.BIDIRECTIONAL || action == SyncAction.OVERWRITE_REMOTE
+        val replaceLocal = action == SyncAction.OVERWRITE_LOCAL
+        val replaceRemote = action == SyncAction.OVERWRITE_REMOTE
+
+        if (replaceLocal) {
+            val result = overwriteLocal(local, remote, assetMap, label, action, state, now)
+            saveState(result.second)
+            return@withContext result.first
+        }
+
+        val localFolders = local.bundle.folders
+        val remoteFoldersById = remote.folders.associateBy { it.id }
+        val localFolderPaths = computeLocalFolderPaths(localFolders, remote.folders, state)
+
+        // Build folder tree for the merged local library.
+        val finalFolders = LinkedHashMap<String, FolderEntity>()
+        localFolders.forEach { finalFolders[it.id] = it }
+        val pathToFolderId = HashMap<String, String>()
+        localFolders.forEach { folder ->
+            localFolderPaths[folder.id]?.let { pathToFolderId[it] = folder.id }
+        }
+        var localChanged = false
+        if (downloadEnabled && !replaceRemote) {
+            val sortedRemote = remote.folders.sortedBy { it.path.count { ch -> ch == '/' } }
+            for (rf in sortedRemote) {
+                val existing = finalFolders[rf.id]
+                if (existing != null) {
+                    if (action == SyncAction.DOWNLOAD) {
+                        val parentId = rf.parentPath?.let { pathToFolderId[it] }
+                        val updated = existing.copy(
+                            name = rf.name,
+                            parentId = parentId,
+                            sortOrder = (rf.meta.order ?: rf.meta.rootOrder ?: 0L).toInt(),
+                            createdAt = rf.meta.created.takeIf { it > 0 }?.times(1000) ?: existing.createdAt,
+                            updatedAt = rf.meta.modified.takeIf { it > 0 }?.times(1000) ?: existing.updatedAt,
+                        )
+                        if (updated != existing) {
+                            finalFolders[rf.id] = updated
+                            localChanged = true
+                        }
+                    }
+                    pathToFolderId.putIfAbsent(rf.path, rf.id)
+                } else {
+                    val parentId = rf.parentPath?.let { pathToFolderId[it] }
+                    val added = FolderEntity(
+                        id = rf.id,
+                        name = rf.name,
+                        parentId = parentId,
+                        sortOrder = (rf.meta.order ?: rf.meta.rootOrder ?: 0L).toInt(),
+                        createdAt = rf.meta.created.takeIf { it > 0 }?.times(1000) ?: now,
+                        updatedAt = rf.meta.modified.takeIf { it > 0 }?.times(1000) ?: now,
+                    )
+                    finalFolders[rf.id] = added
+                    pathToFolderId[rf.path] = rf.id
+                    localChanged = true
+                }
+            }
+        }
+        val finalFolderPathById = finalFolders.keys.associateWith { id ->
+            localFolderPaths[id] ?: remoteFoldersById[id]?.path ?: WindowsFormat.safeFileName(finalFolders.getValue(id).name)
+        }
+
+        // Build remote folder path -> local folder id map for applying remote docs.
+        val remoteFolderPathToId = HashMap<String, String>()
+        remote.folders.forEach { rf ->
+            if (finalFolders.containsKey(rf.id)) remoteFolderPathToId[rf.path] = rf.id
+            else if (downloadEnabled && !replaceRemote) remoteFolderPathToId[rf.path] = rf.id
+        }
+
+        // Plan local documents and their remote paths.
+        val allLocalDocs = local.bundle.documents
+        val localActive = allLocalDocs.filter { it.deletedAt == null }
+        val managedLocal = localActive.filter { it.kind != DocKind.TABLE && !it.encrypted }
+        val skippedLocalCount = localActive.size - managedLocal.size
+        val skippedLocalDocIds = (localActive - managedLocal.toSet()).map { it.id }.toSet()
+
+        val takenPaths = mutableSetOf<String>()
+        remote.manifestFiles.keys().forEach { takenPaths.add(it.lowercase()) }
+        remote.index.keys().forEach { key ->
+            if (!key.endsWith("/")) takenPaths.add(key.lowercase())
+        }
+        remote.docs.forEach { takenPaths.add(it.path.lowercase()) }
+        finalFolders.values.forEach { folder ->
+            finalFolderPathById[folder.id]?.let { takenPaths.add(it.lowercase()) }
+        }
+
+        val plannedLocal = LinkedHashMap<String, PlannedLocalDoc>()
+        for (doc in managedLocal) {
+            val folderPath = doc.folderId?.let { finalFolderPathById[it] } ?: ""
+            val existingPath = remote.docsById[doc.id]?.path
+                ?: remote.indexById[doc.id]
+                ?: state.docs[doc.id]?.path
+            val plan = planLocalDoc(doc, folderPath, existingPath, takenPaths)
+            plannedLocal[doc.id] = plan
+            takenPaths.add(plan.path.lowercase())
+        }
+
+        val finalDocsById = LinkedHashMap<String, DocumentEntity>()
+        allLocalDocs.forEach { finalDocsById[it.id] = it }
+
+        val uploads = LinkedHashMap<String, PlannedLocalDoc>()
+        val deleteRemotePaths = LinkedHashSet<String>()
+        val deleteIndexPaths = LinkedHashSet<String>()
+        val finalRemoteDocs = LinkedHashMap<String, FinalRemoteDoc>()
+        val deletedLocalDocIds = LinkedHashSet<String>()
+        var downloadedDocs = 0
+
+        fun applyRemoteDoc(remoteDoc: RemoteWindowsDoc) {
+            val existing = finalDocsById[remoteDoc.id]
+            val folderId = remoteDoc.folderPath.takeIf { it.isNotEmpty() }?.let { remoteFolderPathToId[it] }
+            val kind = when (remoteDoc.format) {
+                WindowsDocFormat.EXCALIDRAW -> DocKind.BOARD
+                WindowsDocFormat.MARKDOWN -> DocKind.MARKDOWN
+                else -> DocKind.DOC
+            }
+            val sourceFormat = when (remoteDoc.format) {
+                WindowsDocFormat.DOCX_XML -> "docx-xml"
+                WindowsDocFormat.MARKDOWN -> "markdown"
+                WindowsDocFormat.EXCALIDRAW -> "excalidraw"
+                WindowsDocFormat.SQLITE -> "sqlite"
+            }
+            val created = remoteDoc.meta.created.takeIf { it > 0 }?.times(1000) ?: existing?.createdAt ?: now
+            val modified = remoteDoc.modifiedMs.takeIf { it > 0 } ?: existing?.updatedAt ?: now
+            val entity = DocumentEntity(
+                id = remoteDoc.id,
+                title = remoteDoc.title,
+                folderId = folderId,
+                parentId = null,
+                kind = kind,
+                content = remoteDoc.content,
+                icon = remoteDoc.icon.ifBlank { existing?.icon.orEmpty() },
+                cover = existing?.cover.orEmpty(),
+                favorite = remoteDoc.meta.starred > 0,
+                pinned = remoteDoc.meta.pinned,
+                rating = remoteDoc.meta.rating.coerceIn(0, 5),
+                createdAt = created,
+                updatedAt = modified,
+                lastOpenedAt = existing?.lastOpenedAt ?: 0L,
+                deletedAt = null,
+                encrypted = false,
+                sourceFormat = sourceFormat,
+                sortOrder = (remoteDoc.meta.order ?: remoteDoc.meta.rootOrder ?: existing?.sortOrder?.toLong() ?: 0L).toInt(),
+                excerpt = if (kind == DocKind.BOARD) "" else MarkdownParser.excerpt(remoteDoc.content),
+                wordCount = if (kind == DocKind.BOARD) 0 else MarkdownParser.wordCount(remoteDoc.content),
+                reminderAt = existing?.reminderAt,
+            )
+            val changed = existing != entity
+            finalDocsById[remoteDoc.id] = entity
+            finalRemoteDocs[remoteDoc.id] = FinalRemoteDoc(remoteDoc.path, remoteDoc.remoteFp, remoteDoc.folderPath)
+            if (changed) localChanged = true
+            downloadedDocs++
+        }
+
+        fun queueUpload(plan: PlannedLocalDoc) {
+            uploads[plan.doc.id] = plan
+        }
+
+        // Local docs previously synced but now missing/trashed on Android.
+        for ((id, stored) in state.docs) {
+            val active = managedLocal.firstOrNull { it.id == id }
+            if (active != null) continue
+            val remoteDoc = remote.docsById[id] ?: continue
+            if (action == SyncAction.UPLOAD || replaceRemote) continue
+            if (action == SyncAction.DOWNLOAD || replaceLocal) continue
+            // Bidirectional.
+            val remoteChanged = remoteDoc.remoteFp != stored.remoteFp
+            if (!remoteChanged) {
+                deleteRemotePaths.add(remoteDoc.path)
+                deleteIndexPaths.add(remoteDoc.path)
+                deletedLocalDocIds.add(id)
+            } else {
+                val policy = settings.syncConflict
+                when {
+                    policy == "localWins" -> {
+                        deleteRemotePaths.add(remoteDoc.path)
+                        deleteIndexPaths.add(remoteDoc.path)
+                        deletedLocalDocIds.add(id)
+                    }
+                    else -> applyRemoteDoc(remoteDoc)
+                }
+            }
+        }
+
+        if (replaceRemote) {
+            // Overwrite cloud with local managed documents; delete other remote managed docs below.
+            plannedLocal.values.forEach { queueUpload(it) }
+            finalDocsById.forEach { (id, doc) ->
+                if (id in skippedLocalDocIds || doc.deletedAt != null) return@forEach
+                val plan = plannedLocal[id] ?: return@forEach
+                // final remote info is filled after upload.
+            }
+            val targetPaths = plannedLocal.values.map { it.path.lowercase() }.toSet()
+            remote.docs.forEach { rd ->
+                if (rd.path.lowercase() !in targetPaths) {
+                    deleteRemotePaths.add(rd.path)
+                    deleteIndexPaths.add(rd.path)
+                }
+            }
+        } else {
+            for (rd in remote.docs) {
+                val plan = plannedLocal[rd.id]
+                if (plan != null) {
+                    val baseline = state.docs[rd.id]
+                    val remoteChanged = baseline == null || rd.remoteFp != baseline.remoteFp
+                    val localChangedSince = baseline == null || plan.localFp != baseline.localFp
+                    val pathChanged = plan.path != rd.path
+                    when (action) {
+                        SyncAction.UPLOAD -> {
+                            if (baseline == null || localChangedSince || pathChanged) queueUpload(plan)
+                            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+                        }
+                        SyncAction.DOWNLOAD -> {
+                            applyRemoteDoc(rd)
+                        }
+                        SyncAction.BIDIRECTIONAL -> {
+                            when {
+                                !localChangedSince && !remoteChanged && !pathChanged -> {
+                                    finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+                                }
+                                localChangedSince && !remoteChanged -> queueUpload(plan)
+                                !localChangedSince && remoteChanged -> applyRemoteDoc(rd)
+                                else -> {
+                                    val policy = settings.syncConflict
+                                    when {
+                                        policy == "localWins" -> queueUpload(plan)
+                                        policy == "remoteWins" -> applyRemoteDoc(rd)
+                                        policy == "newerWins" -> {
+                                            if (plan.doc.updatedAt >= rd.modifiedMs) queueUpload(plan) else applyRemoteDoc(rd)
+                                        }
+                                        else -> {
+                                            // keepBoth: keep local and upload it, plus keep the remote version as a local conflict copy.
+                                            queueUpload(plan)
+                                            val copyId = UUID.randomUUID().toString()
+                                            val copyEntity = DocumentEntity(
+                                                id = copyId,
+                                                title = "${plan.doc.title}（冲突副本）",
+                                                folderId = plan.doc.folderId,
+                                                parentId = null,
+                                                kind = if (rd.format == WindowsDocFormat.EXCALIDRAW) DocKind.BOARD else DocKind.MARKDOWN,
+                                                content = rd.content,
+                                                icon = rd.icon,
+                                                favorite = false,
+                                                pinned = false,
+                                                rating = 0,
+                                                createdAt = now,
+                                                updatedAt = now,
+                                                sourceFormat = when (rd.format) {
+                                                    WindowsDocFormat.DOCX_XML -> "docx-xml"
+                                                    WindowsDocFormat.EXCALIDRAW -> "excalidraw"
+                                                    else -> "markdown"
+                                                },
+                                                sortOrder = plan.doc.sortOrder + 1,
+                                                excerpt = if (rd.format == WindowsDocFormat.EXCALIDRAW) "" else MarkdownParser.excerpt(rd.content),
+                                                wordCount = if (rd.format == WindowsDocFormat.EXCALIDRAW) 0 else MarkdownParser.wordCount(rd.content),
+                                            )
+                                            finalDocsById[copyId] = copyEntity
+                                            val copyFolderPath = copyEntity.folderId?.let { finalFolderPathById[it] } ?: ""
+                                            val copyPlan = planLocalDoc(copyEntity, copyFolderPath, null, takenPaths)
+                                            takenPaths.add(copyPlan.path.lowercase())
+                                            queueUpload(copyPlan)
+                                            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+                                            localChanged = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> {}
+                    }
+                } else {
+                    val localExisting = finalDocsById[rd.id]
+                    val localDeletedOrMissing = localExisting == null || localExisting.deletedAt != null
+                    val deletedInTrashButActiveMissing = localDeletedOrMissing && state.docs.containsKey(rd.id)
+                    when (action) {
+                        SyncAction.UPLOAD, SyncAction.OVERWRITE_REMOTE -> {
+                            // Keep remote-only docs untouched.
+                        }
+                        SyncAction.DOWNLOAD -> applyRemoteDoc(rd)
+                        SyncAction.BIDIRECTIONAL -> {
+                            if (deletedInTrashButActiveMissing && state.docs[rd.id]?.remoteFp == rd.remoteFp) {
+                                // Local was deleted and remote did not change: keep the local deletion.
+                            } else {
+                                applyRemoteDoc(rd)
+                            }
+                        }
+                        else -> {}
+                    }
+                }
+            }
+            // Local docs that have no remote counterpart.
+            for (plan in plannedLocal.values) {
+                val rd = remote.docsById[plan.doc.id]
+                if (rd != null) continue
+                val baseline = state.docs[plan.doc.id]
+                when (action) {
+                    SyncAction.UPLOAD, SyncAction.BIDIRECTIONAL -> queueUpload(plan)
+                    SyncAction.DOWNLOAD -> {}
+                    else -> {}
+                }
+                if (baseline != null && action == SyncAction.BIDIRECTIONAL) {
+                    // Remote deleted this document; propagate deletion if local did not change.
+                    val localUnchanged = plan.localFp == baseline.localFp
+                    if (localUnchanged) {
+                        queueUpload(plan) // overwritten below if deletion wins
+                        uploads.remove(plan.doc.id)
+                        finalDocsById.remove(plan.doc.id)
+                        deletedLocalDocIds.add(plan.doc.id)
+                        localChanged = true
+                    } else {
+                        queueUpload(plan)
+                    }
+                }
+            }
+        }
+
+        // Ensure any remote folder path referenced by applied docs exists.
+        // (remote.folders already includes implicit folders from loadRemote.)
+
+        // Assets: merge remote downloads and prepare local uploads.
+        val finalAssets = LinkedHashMap<String, ByteArray>()
+        local.assets.forEach { (name, bytes) -> finalAssets[name] = bytes }
+        if (downloadEnabled) {
+            for ((cloudPath, bytes) in remote.assets) {
+                val localName = assetMap.localFor(cloudPath)
+                val existing = finalAssets[localName]
+                if (existing == null || !existing.contentEquals(bytes)) {
+                    finalAssets[localName] = bytes
+                    localChanged = true
+                }
+            }
+        }
+        var uploadedAssets = 0
+        val assetUploads = LinkedHashSet<String>()
+        if (uploadEnabled) {
+            for ((localName, bytes) in finalAssets) {
+                val cloudPath = assetMap.cloudFor(localName)
+                val remoteBytes = remote.assets[cloudPath]
+                if (remoteBytes == null || !remoteBytes.contentEquals(bytes)) {
+                    assetUploads.add(localName)
+                }
+            }
+        }
+        val assetDeletes = LinkedHashSet<String>()
+        if (replaceRemote) {
+            val targetCloud = finalAssets.keys.map { assetMap.cloudFor(it) }.toSet()
+            remote.assets.keys.forEach { cloud ->
+                if (cloud !in targetCloud) assetDeletes.add(cloud)
+            }
+        }
+
+        // Build/write remote changes when uploading.
+        val remoteIndex = JSONObject(remote.index.toString())
+        val manifestFiles = JSONObject(remote.manifestFiles.toString())
+        val manifestRoot = remote.manifest?.let { JSONObject(it.toString()) } ?: JSONObject()
+        if (replaceRemote) {
+            val keys = manifestFiles.keys().asSequence().toList()
+            keys.forEach { manifestFiles.remove(it) }
+            val indexKeys = remoteIndex.keys().asSequence().toList()
+            indexKeys.forEach { remoteIndex.remove(it) }
+        }
+        val uploadedDocInfo = HashMap<String, UploadedRemoteInfo>()
+        var uploadedDocs = 0
+        var remoteFilesChanged = false
+
+        // Prepare asset cloud paths and upload assets first.
+        if (uploadEnabled) {
+            val nowSec = now / 1000
+            for (localName in assetUploads) {
+                val bytes = finalAssets[localName] ?: continue
+                val cloudPath = assetMap.cloudFor(localName)
+                store.put(cloudPath, bytes)
+                putManifestSig(manifestFiles, cloudPath, bytes, now)
+                uploadedAssets++
+                remoteFilesChanged = true
+            }
+            for (cloudPath in assetDeletes) {
+                store.delete(cloudPath)
+                manifestFiles.remove(cloudPath)
+                remoteFilesChanged = true
+            }
+            // Update/cleanup index keys for folders.
+            val folderPathKeys = finalFolders.values.mapNotNull { finalFolderPathById[it.id] }.toSet()
+            if (replaceRemote) {
+                finalFolders.values.forEach { folder ->
+                    val path = finalFolderPathById[folder.id] ?: return@forEach
+                    val key = "$path/"
+                    val existing = remoteIndex.optJSONObject(key)
+                    remoteIndex.put(key, buildFolderIndexEntry(existing, folder, path))
+                    remoteFilesChanged = true
+                }
+            } else {
+                // Add/update local folders.
+                for (folder in finalFolders.values) {
+                    val remoteFolder = remoteFoldersById[folder.id]
+                    val path = finalFolderPathById[folder.id] ?: continue
+                    if (remoteFolder == null || remoteFolder.path != path) {
+                        val oldKey = remoteFolder?.path?.let { "$it/" }
+                            ?: state.folders[folder.id]?.takeIf { it.isNotBlank() && it != path }?.let { "$it/" }
+                        if (oldKey != null && oldKey != "$path/") {
+                            remoteIndex.remove(oldKey)
+                        }
+                        val key = "$path/"
+                        val existing = remoteIndex.optJSONObject(key)
+                        remoteIndex.put(key, buildFolderIndexEntry(existing, folder, path))
+                        remoteFilesChanged = true
+                    }
+                }
+            }
+            // Upload/create index entries.
+            for (plan in uploads.values) {
+                val existingMeta = (plan.oldPath?.let { remote.index.optJSONObject(it) } ?: remote.index.optJSONObject(plan.path))
+                val meta = buildUploadMeta(existingMeta, plan.doc, plan.folderPath)
+                val indexEntry = mergeDocIndexEntry(existingMeta, meta, plan.folderPath)
+                val oldKey = when {
+                    plan.oldPath != null && plan.oldPath != plan.path -> plan.oldPath
+                    else -> null
+                }
+                if (oldKey != null) {
+                    remoteIndex.remove(oldKey)
+                    deleteIndexPaths.add(oldKey)
+                    deleteRemotePaths.add(oldKey)
+                }
+                remoteIndex.put(plan.path, indexEntry)
+                remoteFilesChanged = true
+            }
+            if (replaceRemote) {
+                // Remove folder entries that aren't part of this library.
+                remoteIndex.keys().asSequence().toList().forEach { key ->
+                    if (key.endsWith("/") && key.trimEnd('/') !in folderPathKeys) {
+                        remoteIndex.remove(key)
+                    }
+                }
+            }
+            // Handle remote deletes.
+            for (path in deleteIndexPaths) remoteIndex.remove(path)
+            for (path in deleteRemotePaths) {
+                store.delete(path)
+                manifestFiles.remove(path)
+                remoteFilesChanged = true
+            }
+            // Format file.
+            val formatBytes = remote.formatBytes ?: "{\"format\": 4}\n".toByteArray(Charsets.UTF_8)
+            if (remote.formatBytes == null) {
+                store.put(WIN_FORMAT, formatBytes)
+                putManifestSig(manifestFiles, WIN_FORMAT, formatBytes, now)
+                remoteFilesChanged = true
+            }
+            // Index file.
+            if (remoteFilesChanged || remote.indexBytes == null) {
+                val indexBytes = (remoteIndex.toString(2) + "\n").toByteArray(Charsets.UTF_8)
+                store.put(WIN_INDEX, indexBytes)
+                putManifestSig(manifestFiles, WIN_INDEX, indexBytes, now)
+                remoteFilesChanged = true
+            }
+            // Document uploads.
+            val assetCloudPath: (String) -> String = { local -> assetMap.cloudFor(local) }
+            for (plan in uploads.values) {
+                val bytes = serializeUpload(plan, assetCloudPath)
+                store.put(plan.path, bytes)
+                putManifestSig(manifestFiles, plan.path, bytes, plan.doc.updatedAt)
+                uploadedDocs++
+                remoteFilesChanged = true
+                val existingMeta = (plan.oldPath?.let { remote.index.optJSONObject(it) } ?: remote.index.optJSONObject(plan.path))
+                val meta = buildUploadMeta(existingMeta, plan.doc, plan.folderPath)
+                val remoteTitle = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.title.ifBlank { WindowsFormat.titleFromFileName(plan.path) }
+                    else WindowsFormat.titleFromFileName(plan.path)
+                val remoteIcon = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.icon else ""
+                val remoteFp = remoteFingerprint(plan.path, bytes, meta, remoteTitle, remoteIcon)
+                uploadedDocInfo[plan.doc.id] = UploadedRemoteInfo(plan.path, remoteFp)
+                finalRemoteDocs[plan.doc.id] = FinalRemoteDoc(plan.path, remoteFp, plan.folderPath)
+            }
+            // Write manifest.
+            if (remoteFilesChanged || remote.manifest == null) {
+                manifestRoot.put("version", 1)
+                manifestRoot.put("updated", nowSec)
+                manifestRoot.put("files", manifestFiles)
+                val manifestBytes = (manifestRoot.toString(2) + "\n").toByteArray(Charsets.UTF_8)
+                store.put(WIN_MANIFEST, manifestBytes)
+                remoteFilesChanged = true
+            }
+        }
+
+        // Record remote-only docs that remain untouched on upload action for state? not local docs.
+        // Build final local bundle and apply if needed.
+        val finalComments = local.bundle.comments
+        val finalVersions = local.bundle.versions
+        val finalEvents = local.bundle.events
+        val finalTemplates = local.bundle.templates
+        val finalAi = local.bundle.aiMessages
+
+        val finalDocsList = finalDocsById.values.toList()
+        if (localChanged) {
+            val bundle = LibraryBundle(
+                version = 1,
+                exportedAt = now,
+                folders = finalFolders.values.toList(),
+                documents = finalDocsList,
+                comments = finalComments,
+                versions = finalVersions,
+                events = finalEvents,
+                templates = finalTemplates,
+                aiMessages = finalAi,
+            )
+            repository.importArchive(LibraryArchive(bundle, finalAssets), createPreBackup = true)
+        }
+
+        // Build new sync state.
+        val newDocsState = LinkedHashMap<String, StoredDocState>()
+        for ((id, remoteInfo) in finalRemoteDocs) {
+            val doc = finalDocsById[id]?.takeIf { it.deletedAt == null } ?: continue
+            if (id in skippedLocalDocIds || doc.kind == DocKind.TABLE || doc.encrypted) continue
+            val localFp = fingerprintLocal(doc, remoteInfo.path, remoteInfo.folderPath)
+            newDocsState[id] = StoredDocState(remoteInfo.path, localFp, remoteInfo.remoteFp)
+        }
+        // Also keep unchanged state entries for remote docs that still exist on cloud and remain mapped.
+        // (State for docs not touched above but unchanged is already preserved via finalRemoteDocs only where
+        // they were evaluated; local-only docs without remote are intentionally omitted.)
+        for (plan in plannedLocal.values) {
+            val id = plan.doc.id
+            if (id in newDocsState || id in deletedLocalDocIds) continue
+            val remoteInfo = finalRemoteDocs[id] ?: continue
+            newDocsState[id] = StoredDocState(
+                remoteInfo.path,
+                fingerprintLocal(plan.doc, remoteInfo.path, remoteInfo.folderPath),
+                remoteInfo.remoteFp,
+            )
+        }
+        val newFolderState = LinkedHashMap<String, String>()
+        finalFolders.values.forEach { folder ->
+            finalFolderPathById[folder.id]?.let { newFolderState[folder.id] = it }
+        }
+        val newState = StoredState(
+            lastSyncAt = now,
+            docs = newDocsState,
+            folders = newFolderState,
+            assets = assetMap.localToCloud,
+        )
+        saveState(newState)
+
+        val skipped = skippedLocalCount + remote.skippedCount
+        val suffixParts = mutableListOf<String>()
+        if (skippedLocalCount > 0) suffixParts.add("跳过 $skippedLocalCount 个 Android 数据表/加密文档")
+        if (remote.skippedCount > 0) suffixParts.add("跳过 ${remote.skippedCount} 个 Windows 数据表文件")
+        val suffix = if (suffixParts.isEmpty()) "" else "；" + suffixParts.joinToString("，")
+        val message = when (action) {
+            SyncAction.UPLOAD -> "已上传到 ${store.label}（Windows 兼容目录）$suffix"
+            SyncAction.OVERWRITE_REMOTE -> "已用本机覆盖 Windows 云端目录（${store.label}）$suffix"
+            SyncAction.DOWNLOAD -> "已从 ${store.label} 读取 Windows 同步目录：下载 $downloadedDocs 篇$suffix"
+            SyncAction.BIDIRECTIONAL -> "Windows 兼容同步完成：上传 $uploadedDocs 篇，下载 $downloadedDocs 篇$suffix"
+            SyncAction.OVERWRITE_LOCAL -> "已用 Windows 云端目录覆盖本地（${store.label}）$suffix"
+        }
+        SyncReport(
+            uploaded = uploadedDocs > 0 || uploadedAssets > 0,
+            downloaded = downloadedDocs > 0,
+            documentCount = finalDocsById.values.count { it.deletedAt == null },
+            folderCount = finalFolders.size,
+            message = message,
+        )
+    }
+
+    private suspend fun overwriteLocal(
+        local: LibraryArchive,
+        remote: RemoteWindowsBundle,
+        assetMap: AssetMap,
+        label: String,
+        action: SyncAction,
+        state: StoredState,
+        now: Long,
+    ): Pair<SyncReport, StoredState> {
+        val finalFolders = LinkedHashMap<String, FolderEntity>()
+        val pathToId = HashMap<String, String>()
+        remote.folders.sortedBy { it.path.count { ch -> ch == '/' } }.forEach { rf ->
+            val parentId = rf.parentPath?.let { pathToId[it] }
+            finalFolders[rf.id] = FolderEntity(
+                id = rf.id,
+                name = rf.name,
+                parentId = parentId,
+                sortOrder = (rf.meta.order ?: rf.meta.rootOrder ?: 0L).toInt(),
+                createdAt = rf.meta.created.takeIf { it > 0 }?.times(1000) ?: now,
+                updatedAt = rf.meta.modified.takeIf { it > 0 }?.times(1000) ?: now,
+            )
+            pathToId[rf.path] = rf.id
+        }
+        val finalDocsById = LinkedHashMap<String, DocumentEntity>()
+        val newDocsState = LinkedHashMap<String, StoredDocState>()
+        val finalRemoteDocs = HashMap<String, FinalRemoteDoc>()
+        var downloaded = 0
+        for (rd in remote.docs) {
+            val existing = local.bundle.documents.firstOrNull { it.id == rd.id }
+            val kind = when (rd.format) {
+                WindowsDocFormat.EXCALIDRAW -> DocKind.BOARD
+                WindowsDocFormat.MARKDOWN -> DocKind.MARKDOWN
+                else -> DocKind.DOC
+            }
+            val entity = DocumentEntity(
+                id = rd.id,
+                title = rd.title,
+                folderId = rd.folderPath.takeIf { it.isNotEmpty() }?.let { pathToId[it] },
+                parentId = null,
+                kind = kind,
+                content = rd.content,
+                icon = rd.icon.ifBlank { existing?.icon.orEmpty() },
+                cover = existing?.cover.orEmpty(),
+                favorite = rd.meta.starred > 0,
+                pinned = rd.meta.pinned,
+                rating = rd.meta.rating.coerceIn(0, 5),
+                createdAt = rd.meta.created.takeIf { it > 0 }?.times(1000) ?: now,
+                updatedAt = rd.modifiedMs.takeIf { it > 0 } ?: now,
+                sourceFormat = when (rd.format) {
+                    WindowsDocFormat.DOCX_XML -> "docx-xml"
+                    WindowsDocFormat.MARKDOWN -> "markdown"
+                    WindowsDocFormat.EXCALIDRAW -> "excalidraw"
+                    WindowsDocFormat.SQLITE -> "sqlite"
+                },
+                sortOrder = (rd.meta.order ?: rd.meta.rootOrder ?: 0L).toInt(),
+                excerpt = if (kind == DocKind.BOARD) "" else MarkdownParser.excerpt(rd.content),
+                wordCount = if (kind == DocKind.BOARD) 0 else MarkdownParser.wordCount(rd.content),
+            )
+            finalDocsById[rd.id] = entity
+            finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath)
+            downloaded++
+        }
+        val finalAssets = LinkedHashMap<String, ByteArray>()
+        remote.assets.forEach { (cloudPath, bytes) ->
+            finalAssets[assetMap.localFor(cloudPath)] = bytes
+        }
+        val bundle = LibraryBundle(
+            version = 1,
+            exportedAt = now,
+            folders = finalFolders.values.toList(),
+            documents = finalDocsById.values.toList(),
+            comments = local.bundle.comments,
+            versions = local.bundle.versions,
+            events = local.bundle.events,
+            templates = local.bundle.templates,
+            aiMessages = local.bundle.aiMessages,
+        )
+        repository.importArchive(LibraryArchive(bundle, finalAssets), createPreBackup = true)
+        val docsState = LinkedHashMap<String, StoredDocState>()
+        for ((id, info) in finalRemoteDocs) {
+            val doc = finalDocsById[id] ?: continue
+            docsState[id] = StoredDocState(info.path, fingerprintLocal(doc, info.path, info.folderPath), info.remoteFp)
+        }
+        val folderState = LinkedHashMap<String, String>()
+        finalFolders.values.forEach { folder ->
+            folderState[folder.id] = remote.folders.firstOrNull { it.id == folder.id }?.path
+                ?: WindowsFormat.safeFileName(folder.name)
+        }
+        val newState = StoredState(now, docsState, folderState, assetMap.localToCloud)
+        val skipped = remote.skippedCount
+        val suffix = if (skipped > 0) "；跳过 $skipped 个 Windows 数据表文件" else ""
+        val report = SyncReport(
+            uploaded = false,
+            downloaded = true,
+            documentCount = finalDocsById.size,
+            folderCount = finalFolders.size,
+            message = "已用 Windows 云端目录覆盖本地（${label.trimEnd('/')}）：下载 $downloaded 篇$suffix",
+        )
+        return report to newState
+    }
+
+    private fun loadRemote(store: WindowsObjectStore, assetMap: AssetMap, state: StoredState): RemoteWindowsBundle {
+        val indexBytes = store.get(WIN_INDEX)
+        val index = indexBytes?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() } ?: JSONObject()
+        val manifestBytes = store.get(WIN_MANIFEST)
+        val manifest = manifestBytes?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() }
+        val manifestFiles = manifest?.optJSONObject("files")?.let { JSONObject(it.toString()) } ?: JSONObject()
+        val formatBytes = store.get(WIN_FORMAT)
+
+        val indexById = HashMap<String, String>()
+        index.keys().asSequence().forEach { key ->
+            if (!key.endsWith("/")) {
+                val id = index.optJSONObject(key)?.optString("id").orEmpty()
+                if (id.isNotBlank()) indexById.putIfAbsent(id, key)
+            }
+        }
+
+        // Assets listed in the Windows manifest.
+        val assets = LinkedHashMap<String, ByteArray>()
+        val assetKeys = manifestFiles.keys().asSequence().filter { WindowsFormat.isAssetPath(it) }.toList()
+        for (cloudPath in assetKeys) {
+            val bytes = runCatching { store.get(cloudPath) }.getOrNull() ?: continue
+            assets[cloudPath] = bytes
+            assetMap.localFor(cloudPath)
+        }
+
+        // Candidate document paths from manifest and index.
+        val candidates = LinkedHashSet<String>()
+        manifestFiles.keys().asSequence().forEach { path ->
+            if (!WindowsFormat.isInternalPath(path) && WindowsFormat.isDocumentPath(path)) candidates.add(path)
+        }
+        index.keys().asSequence().forEach { path ->
+            if (!path.endsWith("/") && !WindowsFormat.isInternalPath(path) && WindowsFormat.isDocumentPath(path)) candidates.add(path)
+        }
+
+        val docs = mutableListOf<RemoteWindowsDoc>()
+        val foldersFromIndex = mutableListOf<RemoteWindowsFolder>()
+        index.keys().asSequence().forEach { key ->
+            if (key.endsWith("/")) {
+                val path = key.trimEnd('/')
+                if (path.isNotEmpty() && !WindowsFormat.isInternalPath(key) && path.split('/').none { it.startsWith('.') }) {
+                    val obj = index.optJSONObject(key)
+                    val meta = parseMeta(obj, stableId("folder:$path"))
+                    foldersFromIndex.add(
+                        RemoteWindowsFolder(
+                            id = meta.id,
+                            path = path,
+                            parentPath = path.substringBeforeLast('/', "").ifBlank { null },
+                            name = path.substringAfterLast('/'),
+                            meta = meta,
+                        ),
+                    )
+                }
+            }
+        }
+
+        val skipped = 0
+        var skippedRemoteTables = 0
+        for (path in candidates) {
+            val format = WindowsFormat.formatOf(path) ?: continue
+            if (format == WindowsDocFormat.SQLITE) {
+                // Leave Windows data tables untouched for the desktop app.
+                skippedRemoteTables++
+                continue
+            }
+            val bytes = runCatching { store.get(path) }.getOrNull() ?: continue
+            val metaObj = index.optJSONObject(path)
+            val manifestObj = manifestFiles.optJSONObject(path)
+            val meta = parseMeta(metaObj, indexById.entries.firstOrNull { it.value == path }?.key ?: stableId("doc:$path"))
+                .let { m ->
+                    if (m.modified == 0L) {
+                        val modNanos = manifestObj?.optLong("modified", 0L) ?: 0L
+                        if (modNanos > 0) m.copy(modified = modNanos / 1_000_000_000L) else m
+                    } else m
+                }
+            val id = indexById.entries.firstOrNull { it.value == path }?.key ?: meta.id
+            val normalizedMeta = meta.copy(id = id)
+            val parsed: Triple<String, String, String> = when (format) {
+                WindowsDocFormat.DOCX_XML -> {
+                    val parsedDoc = WindowsFormat.docxToMarkdown(String(bytes, Charsets.UTF_8), path) { cloud ->
+                        assetMap.localFor(cloud)
+                    }
+                    Triple(parsedDoc.title, parsedDoc.icon, parsedDoc.content)
+                }
+                WindowsDocFormat.MARKDOWN -> {
+                    val raw = String(bytes, Charsets.UTF_8)
+                    val content = WindowsFormat.rewriteMarkdownAssetLinks(
+                        raw, path, toAndroid = true,
+                        assetLocalName = { cloud -> assetMap.localFor(cloud) },
+                        assetCloudPath = { local -> assetMap.cloudFor(local) },
+                    )
+                    Triple(WindowsFormat.titleFromFileName(path), "", content)
+                }
+                WindowsDocFormat.EXCALIDRAW -> Triple(
+                    WindowsFormat.titleFromFileName(path), "",
+                    WindowsFormat.excalidrawToAndroid(String(bytes, Charsets.UTF_8)),
+                )
+                WindowsDocFormat.SQLITE -> continue
+            }
+            val modifiedMs = normalizedMeta.modified.takeIf { it > 0 }?.times(1000)
+                ?: manifestObj?.optLong("modified", 0L)?.takeIf { it > 0 }?.div(1_000_000L)
+                ?: 0L
+            val remoteFp = remoteFingerprint(path, bytes, normalizedMeta, parsed.first, parsed.second)
+            docs.add(
+                RemoteWindowsDoc(
+                    id = id,
+                    path = path,
+                    folderPath = path.substringBeforeLast('/', ""),
+                    format = format,
+                    title = parsed.first,
+                    icon = parsed.second,
+                    content = parsed.third,
+                    rawBytes = bytes,
+                    meta = normalizedMeta,
+                    modifiedMs = modifiedMs,
+                    remoteFp = remoteFp,
+                ),
+            )
+        }
+
+        val foldersByPath = LinkedHashMap<String, RemoteWindowsFolder>()
+        foldersFromIndex.forEach { foldersByPath[it.path] = it }
+        fun ensureFolderPath(path: String) {
+            if (path.isBlank()) return
+            val parent = path.substringBeforeLast('/', "").ifBlank { null }
+            if (parent != null) ensureFolderPath(parent)
+            if (foldersByPath.containsKey(path)) return
+            foldersByPath[path] = RemoteWindowsFolder(
+                id = stableId("folder:$path"),
+                path = path,
+                parentPath = parent,
+                name = path.substringAfterLast('/'),
+                meta = WinMeta(id = stableId("folder:$path")),
+            )
+        }
+        docs.forEach { doc ->
+            if (doc.folderPath.isNotEmpty()) ensureFolderPath(doc.folderPath)
+        }
+        val folders = foldersByPath.values.sortedBy { it.path.count { ch -> ch == '/' } }
+        val docsById = docs.associateBy { it.id }
+        val empty = manifestBytes == null && indexBytes == null && docs.isEmpty() && assets.isEmpty()
+        return RemoteWindowsBundle(
+            docs = docs,
+            folders = folders,
+            assets = assets,
+            index = index,
+            indexBytes = indexBytes,
+            manifest = manifest,
+            manifestFiles = manifestFiles,
+            formatBytes = formatBytes,
+            docsById = docsById,
+            indexById = indexById,
+            skippedCount = skippedRemoteTables,
+            empty = empty,
+        )
+    }
+
+    private fun computeLocalFolderPaths(
+        localFolders: List<FolderEntity>,
+        remoteFolders: List<RemoteWindowsFolder>,
+        state: StoredState,
+    ): Map<String, String> {
+        val remoteById = remoteFolders.associateBy { it.id }
+        val children = localFolders.groupBy { it.parentId }
+        val taken = remoteFolders.map { it.path.lowercase() }.toMutableSet()
+        val result = LinkedHashMap<String, String>()
+        fun visit(folder: FolderEntity) {
+            if (result.containsKey(folder.id)) return
+            val parentPath = folder.parentId?.let { result[it] } ?: ""
+            val safe = WindowsFormat.safeFileName(folder.name)
+            val remote = remoteById[folder.id]
+            if (remote != null && remote.path.substringAfterLast('/') == safe && (remote.parentPath ?: "") == parentPath) {
+                result[folder.id] = remote.path
+            } else {
+                val oldRemotePath = remote?.path?.lowercase() ?: state.folders[folder.id]?.lowercase()
+                var n = 1
+                while (true) {
+                    val baseName = if (n == 1) safe else "$safe $n"
+                    val candidate = if (parentPath.isEmpty()) baseName else "$parentPath/$baseName"
+                    val lower = candidate.lowercase()
+                    if (lower !in taken || lower == oldRemotePath) {
+                        result[folder.id] = candidate
+                        taken.add(lower)
+                        break
+                    }
+                    n++
+                }
+            }
+            children[folder.id]?.sortedBy { it.sortOrder }?.forEach { visit(it) }
+        }
+        localFolders.filter { it.parentId == null }.sortedBy { it.sortOrder }.forEach { visit(it) }
+        // Orphans or cycles.
+        var guard = 0
+        for (folder in localFolders) {
+            if (result.containsKey(folder.id)) continue
+            var name = WindowsFormat.safeFileName(folder.name)
+            if (name.lowercase() in taken) name = "$name ${++guard}"
+            result[folder.id] = name
+            taken.add(name.lowercase())
+        }
+        return result
+    }
+
+    private fun planLocalDoc(
+        doc: DocumentEntity,
+        folderPath: String,
+        existingPath: String?,
+        takenPaths: Set<String>,
+    ): PlannedLocalDoc {
+        val existingFormat = existingPath?.let { WindowsFormat.formatOf(it) }
+        val format = when {
+            doc.kind == DocKind.BOARD -> WindowsDocFormat.EXCALIDRAW
+            existingPath != null && existingFormat == WindowsDocFormat.DOCX_XML -> WindowsDocFormat.DOCX_XML
+            else -> WindowsDocFormat.MARKDOWN
+        }
+        val existingParent = existingPath?.substringBeforeLast('/', "")
+        val existingName = existingPath?.substringAfterLast('/')
+        val existingStem = existingName?.substringBeforeLast('.', existingName)
+        val safe = WindowsFormat.safeFileName(doc.title)
+        val stemMatches = existingStem != null && (
+            existingStem == safe || existingStem == doc.title ||
+                (existingStem.startsWith("$safe ") && existingStem.removePrefix("$safe ").toIntOrNull()?.let { it >= 2 } == true)
+            )
+        val extMatches = existingPath != null && existingFormat == format
+        val path = if (existingPath != null && existingParent == folderPath && stemMatches && extMatches) {
+            existingPath
+        } else {
+            val takenWithoutOld = if (existingPath != null) takenPaths.filterNot { it == existingPath.lowercase() }.toSet() else takenPaths
+            WindowsFormat.freePath(folderPath, doc.title, format.extension, takenWithoutOld)
+        }
+        val localFp = fingerprintLocal(doc, path, folderPath)
+        return PlannedLocalDoc(doc, path, existingPath?.takeIf { it != path }, format, folderPath, localFp)
+    }
+
+    private fun serializeUpload(plan: PlannedLocalDoc, assetCloudPath: (String) -> String): ByteArray {
+        val text = when (plan.format) {
+            WindowsDocFormat.DOCX_XML -> WindowsFormat.markdownToDocx(
+                title = plan.doc.title,
+                markdown = plan.doc.content,
+                icon = plan.doc.icon,
+                docPath = plan.path,
+                assetCloudPath = assetCloudPath,
+            )
+            WindowsDocFormat.MARKDOWN -> WindowsFormat.rewriteMarkdownAssetLinks(
+                markdown = plan.doc.content,
+                docPath = plan.path,
+                toAndroid = false,
+                assetLocalName = { local -> assetCloudPath(local) },
+                assetCloudPath = assetCloudPath,
+            )
+            WindowsDocFormat.EXCALIDRAW -> WindowsFormat.androidToExcalidraw(plan.doc.content) + "\n"
+            WindowsDocFormat.SQLITE -> ""
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    private fun fingerprintLocal(doc: DocumentEntity, remotePath: String, folderPath: String): String {
+        val source = listOf(
+            remotePath,
+            folderPath,
+            doc.kind,
+            doc.title,
+            doc.content,
+            doc.icon,
+            doc.pinned.toString(),
+            doc.favorite.toString(),
+            doc.rating.toString(),
+            doc.sortOrder.toString(),
+        ).joinToString("\u0001")
+        return sha256Hex(source)
+    }
+
+    private fun remoteFingerprint(
+        path: String,
+        bytes: ByteArray,
+        meta: WinMeta,
+        title: String,
+        icon: String,
+    ): String {
+        return sha256Hex("$path\u0001${sha256Hex(bytes)}\u0001${meta.canonical()}\u0001$title\u0001$icon")
+    }
+
+    private fun parseMeta(obj: JSONObject?, fallbackId: String): WinMeta {
+        if (obj == null) return WinMeta(id = fallbackId)
+        val id = obj.optString("id").ifBlank { fallbackId }
+        return WinMeta(
+            id = id,
+            created = obj.optLong("created", 0L),
+            modified = obj.optLong("modified", 0L),
+            pinned = obj.optBoolean("pinned", false),
+            starred = obj.optLong("starred", 0L),
+            rating = obj.optInt("rating", 0),
+            order = if (obj.has("order")) obj.optLong("order") else null,
+            rootOrder = if (obj.has("root_order")) obj.optLong("root_order") else null,
+        )
+    }
+
+    private fun buildUploadMeta(existing: JSONObject?, doc: DocumentEntity, folderPath: String): WinMeta {
+        val old = parseMeta(existing, doc.id)
+        val created = old.created.takeIf { it > 0 } ?: (doc.createdAt / 1000)
+        val modified = (doc.updatedAt / 1000).takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000)
+        val order = doc.sortOrder.toLong() + 1
+        return WinMeta(
+            id = doc.id,
+            created = created,
+            modified = modified,
+            pinned = doc.pinned,
+            starred = if (doc.favorite) 1L else 0L,
+            rating = doc.rating.coerceIn(0, 5),
+            order = if (folderPath.isEmpty()) null else order,
+            rootOrder = if (folderPath.isEmpty()) order else null,
+        )
+    }
+
+    private fun mergeDocIndexEntry(existing: JSONObject?, meta: WinMeta, folderPath: String): JSONObject {
+        val obj = runCatching { JSONObject(existing?.toString() ?: "{}") }.getOrElse { JSONObject() }
+        obj.put("id", meta.id)
+        obj.put("created", meta.created)
+        obj.put("modified", meta.modified)
+        if (meta.pinned) obj.put("pinned", true) else obj.remove("pinned")
+        if (meta.starred > 0) obj.put("starred", meta.starred) else obj.remove("starred")
+        if (meta.rating > 0) obj.put("rating", meta.rating) else obj.remove("rating")
+        if (folderPath.isEmpty()) {
+            obj.put("root_order", meta.rootOrder ?: 1L)
+            obj.remove("order")
+        } else {
+            obj.put("order", meta.order ?: 1L)
+            obj.remove("root_order")
+        }
+        return obj
+    }
+
+    private fun buildFolderIndexEntry(existing: JSONObject?, folder: FolderEntity, path: String): JSONObject {
+        val obj = runCatching { JSONObject(existing?.toString() ?: "{}") }.getOrElse { JSONObject() }
+        obj.put("id", folder.id)
+        obj.put("created", folder.createdAt / 1000)
+        obj.put("modified", folder.updatedAt / 1000)
+        val order = folder.sortOrder.toLong() + 1
+        if (path.contains('/')) {
+            obj.put("order", order)
+            obj.remove("root_order")
+        } else {
+            obj.put("root_order", order)
+            obj.remove("order")
+        }
+        return obj
+    }
+
+    private fun putManifestSig(files: JSONObject, path: String, bytes: ByteArray, modifiedMs: Long) {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        var hash = 0L
+        for (i in 0 until minOf(8, digest.size)) {
+            hash = (hash shl 8) or (digest[i].toLong() and 0xFF)
+        }
+        hash = hash and 0x7fffffffffffffffL
+        val nanos = (if (modifiedMs > 0) modifiedMs else System.currentTimeMillis()) * 1_000_000L
+        files.put(
+            path,
+            JSONObject()
+                .put("size", bytes.size.toLong())
+                .put("modified", nanos)
+                .put("hash", hash),
+        )
+    }
+
+    private fun loadState(): StoredState {
+        if (!stateFile.isFile) return StoredState()
+        val root = runCatching { JSONObject(stateFile.readText(Charsets.UTF_8)) }.getOrNull() ?: return StoredState()
+        val docsObj = root.optJSONObject("docs") ?: JSONObject()
+        val docs = LinkedHashMap<String, StoredDocState>()
+        docsObj.keys().asSequence().forEach { id ->
+            val o = docsObj.optJSONObject(id) ?: return@forEach
+            val path = o.optString("path")
+            if (path.isNotBlank()) {
+                docs[id] = StoredDocState(
+                    path = path,
+                    localFp = o.optString("local", ""),
+                    remoteFp = o.optString("remote", ""),
+                )
+            }
+        }
+        val foldersObj = root.optJSONObject("folders") ?: JSONObject()
+        val folders = LinkedHashMap<String, String>()
+        foldersObj.keys().asSequence().forEach { id ->
+            val path = foldersObj.optString(id)
+            if (path.isNotBlank()) folders[id] = path
+        }
+        val assetsObj = root.optJSONObject("assets") ?: JSONObject()
+        val assets = LinkedHashMap<String, String>()
+        assetsObj.keys().asSequence().forEach { local ->
+            val cloud = assetsObj.optString(local)
+            if (local.isNotBlank() && cloud.isNotBlank()) assets[local] = cloud
+        }
+        return StoredState(
+            lastSyncAt = root.optLong("lastSyncAt", 0L),
+            docs = docs,
+            folders = folders,
+            assets = assets,
+        )
+    }
+
+    private fun saveState(state: StoredState) {
+        val root = JSONObject()
+        root.put("version", 1)
+        root.put("lastSyncAt", state.lastSyncAt)
+        val docs = JSONObject()
+        state.docs.forEach { (id, s) ->
+            docs.put(id, JSONObject().put("path", s.path).put("local", s.localFp).put("remote", s.remoteFp))
+        }
+        root.put("docs", docs)
+        val folders = JSONObject()
+        state.folders.forEach { (id, path) -> folders.put(id, path) }
+        root.put("folders", folders)
+        val assets = JSONObject()
+        state.assets.forEach { (local, cloud) -> assets.put(local, cloud) }
+        root.put("assets", assets)
+        runCatching {
+            stateFile.parentFile?.mkdirs()
+            stateFile.writeText(root.toString(2), Charsets.UTF_8)
+        }
+    }
+}
+
+private fun stableId(seed: String): String =
+    UUID.nameUUIDFromBytes("quietnext-windows:$seed".toByteArray(Charsets.UTF_8)).toString()
+
+private fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charsets.UTF_8))
+
+private fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    return digest.joinToString("") { "%02x".format(it) }
+}

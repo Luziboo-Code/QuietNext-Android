@@ -132,6 +132,7 @@ fun SettingsScreen(
     var skills by remember { mutableStateOf(repository.skillNames()) }
 
     var syncProvider by remember { mutableStateOf(settings.syncProvider) }
+    var syncFormat by remember { mutableStateOf(settings.syncFormat) }
     var syncUrl by remember { mutableStateOf(settings.syncUrl) }
     var syncBucket by remember { mutableStateOf(settings.syncBucket) }
     var syncRegion by remember { mutableStateOf(settings.syncRegion) }
@@ -194,12 +195,13 @@ fun SettingsScreen(
         settingsStore.update { current ->
             current.copy(
                 syncProvider = syncProvider,
+                syncFormat = syncFormat,
                 syncUrl = syncUrl.trim(),
                 syncBucket = syncBucket.trim(),
                 syncRegion = syncRegion.trim(),
                 syncAccessKey = syncAccessKey.trim(),
                 syncSecretKey = syncSecretKey.trim(),
-                syncPrefix = syncPrefix.trim().ifBlank { "QuietNext" },
+                syncPrefix = syncPrefix.trim(),
                 syncConflict = syncConflict,
                 syncAuto = syncAuto,
             )
@@ -601,10 +603,19 @@ fun SettingsScreen(
                 item(key = "sync") {
                     SettingsSection("同步") {
                         Text(
-                            "通过 WebDAV 或 S3 兼容存储同步整个资料库。同步文件包含文档、历史、评论、事件、模板与附件。",
+                            "通过 WebDAV 或 S3 兼容存储同步资料库。Windows 兼容模式直接读写桌面版的云端逐文件目录；Android 归档模式使用旧版整库 quietnext-backup.zip。",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.secondaryText,
                         )
+                        Text("同步格式", style = androidx.compose.material3.MaterialTheme.typography.labelLarge, color = colors.secondaryText)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ChoiceChip("Windows 兼容（逐文件）", syncFormat != "archive") { syncFormat = "windows" }
+                            ChoiceChip("Android 归档（旧版）", syncFormat == "archive") { syncFormat = "archive" }
+                        }
+                        Text("存储方式", style = androidx.compose.material3.MaterialTheme.typography.labelLarge, color = colors.secondaryText)
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -628,8 +639,26 @@ fun SettingsScreen(
                                 color = colors.secondaryText,
                             )
                             if (syncProvider == "s3" && syncBucket.isNotBlank()) {
+                                val label = if (syncFormat == "archive") {
+                                    "远端归档：s3://${syncBucket.trim().trim('/')}/${syncObjectKey(syncPrefix)}"
+                                } else {
+                                    val prefix = syncPrefix.trim().trim('/')
+                                    "Windows 云端目录：s3://${syncBucket.trim().trim('/')}/${if (prefix.isEmpty()) "" else "$prefix/"}"
+                                }
                                 Text(
-                                    "远端归档：s3://${syncBucket.trim().trim('/')}/${syncObjectKey(syncPrefix)}",
+                                    label,
+                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    color = colors.tertiaryText,
+                                )
+                            }
+                            if (syncProvider == "webdav" && syncUrl.isNotBlank()) {
+                                val label = if (syncFormat == "archive") {
+                                    "远端归档：${syncUrl.trim().trimEnd('/')}/${syncObjectKey(syncPrefix)}"
+                                } else {
+                                    "Windows 云端目录：${syncUrl.trim().trimEnd('/')}/"
+                                }
+                                Text(
+                                    label,
                                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                     color = colors.tertiaryText,
                                 )
@@ -670,14 +699,21 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
                             )
-                            OutlinedTextField(
-                                value = syncPrefix,
-                                onValueChange = { syncPrefix = it },
-                                label = { Text("远端目录前缀（默认 QuietNext）") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                            )
+                            if (syncFormat == "archive" || syncProvider == "s3") {
+                                OutlinedTextField(
+                                    value = syncPrefix,
+                                    onValueChange = { syncPrefix = it },
+                                    label = {
+                                        Text(
+                                            if (syncFormat == "archive") "远端目录前缀（默认 QuietNext）"
+                                            else "远端目录前缀（与 Windows 版一致，留空为根目录）",
+                                        )
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                            }
                             Text("双向同步的冲突策略", style = androidx.compose.material3.MaterialTheme.typography.labelLarge, color = colors.secondaryText)
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -784,9 +820,16 @@ fun SettingsScreen(
                             color = colors.secondaryText,
                         )
                         Text(
-                            "首次同步请使用「双向同步（合并）」或「上传本地」；云端尚无备份时，「下载云端」会提示并可一键上传本地。\n" +
-                                "Android 版同步使用整库归档 quietnext-backup.zip，不能直接读取 Windows 桌面版逐文件 S3 目录。\n" +
-                                "覆盖云端会用本机整个资料库替换远端内容；覆盖本地与下载会用云端内容替换本机。覆盖本地前会先在应用备份目录保存本机备份，且所有覆盖操作都会再次确认。",
+                            if (syncFormat != "archive") {
+                                "Windows 兼容模式直接读写桌面版云端目录（.xml / .md / .excalidraw、.assets、.quiet/index.json、.quietnext-sync/manifest.json）。\n" +
+                                    "首次同步：云端已有 Windows 文档可点「下载云端」合并或「覆盖本地」拉取；云端为空可点「双向同步（合并）」或「上传本地」。\n" +
+                                    "Android 数据表与加密文档暂不参与 Windows 兼容同步，会保留在本机/云端但被跳过。\n" +
+                                    "覆盖云端会按本机资料库重建云端文档与清单；覆盖本地会替换本机资料库（先自动备份）。"
+                            } else {
+                                "Android 归档模式使用整库 quietnext-backup.zip，与 Windows 桌面版逐文件同步目录不互通。\n" +
+                                    "首次同步请使用「双向同步（合并）」或「上传本地」；云端尚无备份时，「下载云端」会提示并可一键上传本地。\n" +
+                                    "覆盖云端会用本机整个资料库替换远端内容；覆盖本地与下载会用云端内容替换本机。覆盖本地前会先在应用备份目录保存本机备份，且所有覆盖操作都会再次确认。"
+                            },
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.tertiaryText,
                         )
@@ -996,11 +1039,33 @@ fun SettingsScreen(
     }
 
     confirmSyncAction?.let { action ->
+        val windowsMode = syncFormat != "archive"
         val (title, message) = when (action) {
-            SyncAction.OVERWRITE_REMOTE -> "覆盖云端" to "将把本机整个资料库上传并替换远端内容。云端原有内容会被覆盖，是否继续？"
-            SyncAction.OVERWRITE_LOCAL, SyncAction.DOWNLOAD -> "用云端覆盖本地" to "将从远端下载资料库并替换本机内容。本机原资料会先自动备份到应用备份目录，是否继续？"
-            SyncAction.UPLOAD -> "上传本地" to "将把本机资料库上传到远端。"
-            SyncAction.BIDIRECTIONAL -> "双向同步" to "将合并本机与远端资料库。"
+            SyncAction.OVERWRITE_REMOTE -> "覆盖云端" to if (windowsMode) {
+                "将用本机文档/文件夹/附件重建 Windows 云端同步目录并更新索引与清单；云端原有的其他受管文档会被移除，是否继续？"
+            } else {
+                "将把本机整个资料库上传并替换远端内容。云端原有内容会被覆盖，是否继续？"
+            }
+            SyncAction.OVERWRITE_LOCAL -> "用云端覆盖本地" to if (windowsMode) {
+                "将用 Windows 云端目录替换本机资料库的文档、文件夹与附件。本机原资料会先自动备份到应用备份目录，是否继续？"
+            } else {
+                "将从远端下载资料库并替换本机内容。本机原资料会先自动备份到应用备份目录，是否继续？"
+            }
+            SyncAction.DOWNLOAD -> "下载云端" to if (windowsMode) {
+                "将从 Windows 云端目录读取文档并更新本机资料库（不删除本机独有文档，同 ID 文档以云端为准）。是否继续？"
+            } else {
+                "将从远端下载资料库并替换本机内容。本机原资料会先自动备份到应用备份目录，是否继续？"
+            }
+            SyncAction.UPLOAD -> "上传本地" to if (windowsMode) {
+                "将把本机资料库文档、文件夹与附件写入 Windows 云端同步目录并更新索引与清单。"
+            } else {
+                "将把本机资料库上传到远端。"
+            }
+            SyncAction.BIDIRECTIONAL -> "双向同步" to if (windowsMode) {
+                "将按 Windows 兼容目录格式双向合并本机与云端的文档、文件夹与附件。"
+            } else {
+                "将合并本机与远端资料库。"
+            }
         }
         ConfirmDialog(
             title = title,

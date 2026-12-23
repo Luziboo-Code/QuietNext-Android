@@ -64,7 +64,10 @@ internal data class S3Target(
     val canonicalUri: String,
 )
 
-internal fun s3Target(endpoint: String, bucket: String, prefix: String): S3Target {
+internal fun s3Target(endpoint: String, bucket: String, prefix: String): S3Target =
+    s3TargetForKey(endpoint, bucket, syncObjectKey(prefix))
+
+internal fun s3TargetForKey(endpoint: String, bucket: String, objectKey: String): S3Target {
     val uri = normalizeS3Endpoint(endpoint)
     val hostName = uri.host ?: throw IllegalArgumentException("S3 端点缺少主机名")
     val bucketName = bucket.trim().trim('/')
@@ -76,9 +79,9 @@ internal fun s3Target(endpoint: String, bucket: String, prefix: String): S3Targe
             )
     val host = if (awsVirtualHost) "$bucketName.$hostName$portPart" else "$hostName$portPart"
     val basePath = uri.rawPath.orEmpty().trimEnd('/')
-    val objectKey = syncObjectKey(prefix)
+    val cleanKey = objectKey.trimStart('/')
     val path = AwsV4Signer.canonicalUri(
-        if (awsVirtualHost) "$basePath/$objectKey" else "$basePath/$bucketName/$objectKey",
+        if (awsVirtualHost) "$basePath/$cleanKey" else "$basePath/$bucketName/$cleanKey",
     )
     val scheme = uri.scheme.lowercase()
     return S3Target(url = "$scheme://$host$path", host = host, canonicalUri = path)
@@ -251,6 +254,14 @@ class SyncManager(
     private val repository: QuietRepository,
     private val settingsStore: SettingsStore,
 ) {
+    private val windowsSync: WindowsSyncManager by lazy { WindowsSyncManager(repository, settingsStore) }
+
+    suspend fun sync(action: SyncAction): SyncReport {
+        val settings = settingsStore.settings.value
+        if (settings.syncFormat != "archive") return windowsSync.sync(action)
+        return archiveSync(action)
+    }
+
     private fun storageFor(settings: AppSettings): RemoteStorage {
         return when (settings.syncProvider) {
             "webdav" -> {
@@ -284,7 +295,7 @@ class SyncManager(
         }
     }
 
-    suspend fun sync(action: SyncAction): SyncReport = withContext(Dispatchers.IO) {
+    private suspend fun archiveSync(action: SyncAction): SyncReport = withContext(Dispatchers.IO) {
         val settings = settingsStore.settings.value
         val storage = storageFor(settings)
         val now = System.currentTimeMillis()

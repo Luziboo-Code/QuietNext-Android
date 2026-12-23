@@ -26,7 +26,10 @@ app/src/main/java/com/quietnext/android/
     TableCodec.kt                      多维表格模型、JSON、筛选/排序/分组/统计、CSV
     BoardCodec.kt                      画板模型、JSON、Excalidraw 往返
     BackupCodec.kt                     .qnbackup ZIP、合并与冲突
-    RemoteStorage.kt                   WebDAV、S3 SigV4、SyncManager
+    RemoteStorage.kt                   WebDAV、S3 SigV4、SyncManager、归档同步
+WindowsRemote.kt                   任意对象读写（WebDAV/S3），供 Windows 逐文件同步
+WindowsFormat.kt                   Windows 文件名、DocxXML⇄Markdown、附件链接、Excalidraw 转换
+WindowsSync.kt                     Windows 兼容逐文件同步引擎、索引/清单、增量状态
     AwsV4Signer.kt                     AWS Signature V4
     AiClient.kt                        OpenAI 兼容 Chat Completions、自动续写、技能提示
     ExportManager.kt / PdfExporter.kt  导出 MD/HTML/TXT/PDF/CSV/Excalidraw、系统打印
@@ -80,10 +83,23 @@ ZIP 文件：
 
 ## 5. 同步
 
-- 远端对象：`<prefix>/quietnext-backup.zip`，内容为整个资料库归档；前缀为空时使用 `QuietNext`。Android 归档格式与 Windows 桌面版逐文件 `.quietnext-sync/manifest.json` 布局不互通。
-- WebDAV：Basic Auth（用户名/密码），MKCOL 确保前缀目录，PUT/GET。
-- S3：HTTP PUT/GET 单对象，AWS Signature V4（host、x-amz-content-sha256、x-amz-date、Authorization）；自建 endpoint / MinIO 使用 path-style，AWS 主机使用 virtual-hosted-style；支持自定义 endpoint / region / bucket；404 区分 NoSuchBucket 与对象不存在。
-- 下载/覆盖本地缺少远端归档时抛出专用提示（包含远端归档路径），设置页提供“上传本地”一键动作；首次同步引导使用上传或双向同步。
+- 同步格式（`AppSettings.syncFormat`）：
+  - `windows`（默认）：Windows 桌面版兼容逐文件目录同步。
+  - `archive`：旧版 Android 整库归档 `quietnext-backup.zip`。
+- Windows 兼容远端：
+  - 前缀（S3 与桌面版 `prefix` 一致，留空为根；WebDAV 直接使用目录 URL 为根）。
+  - 文档：`<title>.xml`（DocxXML）↔ Android Markdown（`WindowsFormat` 转换）；`.md`/`.markdown`/`.mdown` 直接同步；`.excalidraw` 经 `BoardCodec` 转换。
+  - 目录：真实文件夹路径；空文件夹通过 `.quiet/index.json` 中带 `/` 的条目保留。
+  - 附件：`.assets/**` 与 Android 扁平资产目录按哈希安全名映射，文档中的 `.assets/...` 相对路径与 `asset://` 链接双向改写。
+  - 元数据：`.quiet/index.json`（id/created/modified/pinned/starred/rating/order/root_order）；保留未知字段与未知文件。
+  - 同步清单：`.quietnext-sync/manifest.json`（version/updated/files: size/modified/hash）；保留未知文件条目。
+  - 本地增量状态：`files/QuietNext/windows-sync-state.json`（每篇文档本地/远端指纹、文件夹路径、资产映射）。
+  - 双向合并：按文档 ID + 本地上次指纹/远端指纹判定变更；冲突策略沿用保留双方/本机/云端/较新；支持覆盖本地/云端、下载合并、上传。
+  - 不兼容项：Windows `.sqlite` 数据表文件原样保留但不导入；Android `TABLE` 与加密文档跳过；XML 内嵌白板/数据表以占位显示。
+- 归档模式远端对象：`<prefix>/quietnext-backup.zip`，内容为整个资料库归档；前缀为空时使用 `QuietNext`。
+- WebDAV：Basic Auth（用户名/密码），MKCOL 确保前缀目录，PUT/GET；Windows 兼容模式使用任意相对路径对象操作并支持 DELETE。
+- S3：HTTP PUT/GET/DELETE 对象，AWS Signature V4（host、x-amz-content-sha256、x-amz-date、Authorization）；自建 endpoint / MinIO 使用 path-style，AWS 主机使用 virtual-hosted-style；支持自定义 endpoint / region / bucket；404 区分 NoSuchBucket 与对象不存在。
+- 下载/覆盖本地缺少远端归档（或 Windows 同步目录）时抛出专用提示（包含远端路径），设置页提供“上传本地”一键动作；首次同步引导使用上传或双向同步。
 - 双向合并：按实体 ID 合并；文档比较 `updatedAt` 与 `syncLastAt`；冲突策略：
   - 保留双方：双方自上次同步后都变更且未删除时，保留本地并生成「（冲突副本）」；
   - 以本机为准 / 以云端为准 / 较新者优先。
@@ -97,6 +113,6 @@ ZIP 文件：
 
 ## 7. 测试
 
-- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`（共 34 项）。
+- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`、`WindowsFormatTest`（共 39 项）。
 - 运行：`:app:testDebugUnitTest`。
-- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；真实云厂商账号与真实 AI 密钥未配置，未做外部端到端验证。
+- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传及 `.assets` 链接映射；真实云厂商账号与真实 AI 密钥未配置，未做外部端到端验证。
