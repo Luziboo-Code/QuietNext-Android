@@ -1,6 +1,8 @@
 package com.quietnext.android.data
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -34,6 +36,19 @@ interface RemoteStorage {
 }
 
 class RemoteStorageException(message: String) : IOException(message)
+
+internal fun normalizeS3Endpoint(endpoint: String): URI {
+    val raw = endpoint.trim().trimEnd('/')
+    val withScheme = if (
+        raw.startsWith("http://", ignoreCase = true) ||
+        raw.startsWith("https://", ignoreCase = true)
+    ) {
+        raw
+    } else {
+        "https://$raw"
+    }
+    return URI(withScheme)
+}
 
 class WebDavStorage(private val url: String, private val username: String, private val password: String, private val prefix: String) : RemoteStorage {
     override val label: String = "WebDAV"
@@ -120,11 +135,7 @@ class S3Storage(
 ) : RemoteStorage {
     override val label: String = "S3"
 
-    private val normalizedEndpoint: URI = run {
-        val raw = endpoint.trim().trimEnd('/')
-        val withScheme = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
-        URI(withScheme)
-    }
+    private val normalizedEndpoint: URI = normalizeS3Endpoint(endpoint)
     private val key: String = prefix.trim().trim('/').ifBlank { "QuietNext" } + "/quietnext-backup.zip"
     private val canonicalUri: String = AwsV4Signer.canonicalUri(
         (normalizedEndpoint.rawPath.orEmpty().trimEnd('/')) + "/" + bucket + "/" + key,
@@ -224,36 +235,31 @@ class SyncManager(
         }
     }
 
-    suspend fun sync(action: SyncAction): SyncReport {
+    suspend fun sync(action: SyncAction): SyncReport = withContext(Dispatchers.IO) {
         val settings = settingsStore.settings.value
         val storage = storageFor(settings)
         val now = System.currentTimeMillis()
         val local = repository.buildArchive()
-        var uploaded = false
-        var downloaded = false
         val localDocCount = local.bundle.documents.count { it.deletedAt == null }
         val localFolderCount = local.bundle.folders.size
 
         when (action) {
             SyncAction.UPLOAD -> {
                 storage.upload(BackupCodec.encodeArchive(local))
-                uploaded = true
                 updateLastSync(now)
-                return SyncReport(true, false, localDocCount, localFolderCount, "已上传到 ${storage.label}")
+                SyncReport(true, false, localDocCount, localFolderCount, "已上传到 ${storage.label}")
             }
             SyncAction.OVERWRITE_REMOTE -> {
                 storage.upload(BackupCodec.encodeArchive(local))
-                uploaded = true
                 updateLastSync(now)
-                return SyncReport(true, false, localDocCount, localFolderCount, "已覆盖云端（${storage.label}）")
+                SyncReport(true, false, localDocCount, localFolderCount, "已覆盖云端（${storage.label}）")
             }
             SyncAction.DOWNLOAD, SyncAction.OVERWRITE_LOCAL -> {
                 val remoteBytes = storage.download() ?: throw RemoteStorageException("云端没有找到 QuietNext 备份")
                 val archive = BackupCodec.decodeArchive(remoteBytes)
                 repository.importArchive(archive, createPreBackup = true)
-                downloaded = true
                 updateLastSync(now)
-                return SyncReport(
+                SyncReport(
                     false,
                     true,
                     archive.bundle.documents.count { it.deletedAt == null },
@@ -265,24 +271,22 @@ class SyncManager(
                 val remoteBytes = storage.download()
                 if (remoteBytes == null) {
                     storage.upload(BackupCodec.encodeArchive(local))
-                    uploaded = true
                     updateLastSync(now)
-                    return SyncReport(true, false, localDocCount, localFolderCount, "云端为空，已上传本地资料库")
+                    SyncReport(true, false, localDocCount, localFolderCount, "云端为空，已上传本地资料库")
+                } else {
+                    val remote = BackupCodec.decodeArchive(remoteBytes)
+                    val merged = BackupCodec.merge(local, remote, settings.syncConflict, settings.syncLastAt, now)
+                    repository.importArchive(merged, createPreBackup = true)
+                    storage.upload(BackupCodec.encodeArchive(merged))
+                    updateLastSync(now)
+                    SyncReport(
+                        true,
+                        true,
+                        merged.bundle.documents.count { it.deletedAt == null },
+                        merged.bundle.folders.size,
+                        "双向同步完成：已合并本地与 ${storage.label}",
+                    )
                 }
-                val remote = BackupCodec.decodeArchive(remoteBytes)
-                val merged = BackupCodec.merge(local, remote, settings.syncConflict, settings.syncLastAt, now)
-                repository.importArchive(merged, createPreBackup = true)
-                storage.upload(BackupCodec.encodeArchive(merged))
-                uploaded = true
-                downloaded = true
-                updateLastSync(now)
-                return SyncReport(
-                    true,
-                    true,
-                    merged.bundle.documents.count { it.deletedAt == null },
-                    merged.bundle.folders.size,
-                    "双向同步完成：已合并本地与 ${storage.label}",
-                )
             }
         }
     }

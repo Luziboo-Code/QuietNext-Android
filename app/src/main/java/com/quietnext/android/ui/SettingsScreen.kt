@@ -607,6 +607,11 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
                             )
+                            Text(
+                                "支持 http:// 与 https:// 地址；自建 WebDAV / MinIO 可填写 http://主机:端口，如经公网访问建议使用 HTTPS。",
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                color = colors.secondaryText,
+                            )
                             if (syncProvider == "s3") {
                                 OutlinedTextField(
                                     value = syncBucket,
