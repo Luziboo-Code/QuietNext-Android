@@ -80,9 +80,10 @@ ZIP 文件：
 
 ## 5. 同步
 
-- 远端对象：`<prefix>/quietnext-backup.zip`，内容为整个资料库归档。
+- 远端对象：`<prefix>/quietnext-backup.zip`，内容为整个资料库归档；前缀为空时使用 `QuietNext`。Android 归档格式与 Windows 桌面版逐文件 `.quietnext-sync/manifest.json` 布局不互通。
 - WebDAV：Basic Auth（用户名/密码），MKCOL 确保前缀目录，PUT/GET。
-- S3：HTTP PUT/GET 单对象，AWS Signature V4（host、x-amz-content-sha256、x-amz-date、Authorization），支持自定义 endpoint / MinIO / region / bucket。
+- S3：HTTP PUT/GET 单对象，AWS Signature V4（host、x-amz-content-sha256、x-amz-date、Authorization）；自建 endpoint / MinIO 使用 path-style，AWS 主机使用 virtual-hosted-style；支持自定义 endpoint / region / bucket；404 区分 NoSuchBucket 与对象不存在。
+- 下载/覆盖本地缺少远端归档时抛出专用提示（包含远端归档路径），设置页提供“上传本地”一键动作；首次同步引导使用上传或双向同步。
 - 双向合并：按实体 ID 合并；文档比较 `updatedAt` 与 `syncLastAt`；冲突策略：
   - 保留双方：双方自上次同步后都变更且未删除时，保留本地并生成「（冲突副本）」；
   - 以本机为准 / 以云端为准 / 较新者优先。
@@ -96,6 +97,6 @@ ZIP 文件：
 
 ## 7. 测试
 
-- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`（共 23 项）。
+- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`（共 34 项）。
 - 运行：`:app:testDebugUnitTest`。
-- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。真实 WebDAV/S3 服务器与真实 AI 密钥未配置，因此未做端到端在线验证。
+- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；真实云厂商账号与真实 AI 密钥未配置，未做外部端到端验证。

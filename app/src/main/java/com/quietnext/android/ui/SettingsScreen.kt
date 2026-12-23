@@ -76,7 +76,9 @@ import com.quietnext.android.data.AppSettings
 import com.quietnext.android.data.DocumentEntity
 import com.quietnext.android.data.DuplicateGroup
 import com.quietnext.android.data.FolderEntity
+import com.quietnext.android.data.RemoteBackupMissingException
 import com.quietnext.android.data.SyncAction
+import com.quietnext.android.data.syncObjectKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -209,10 +211,23 @@ fun SettingsScreen(
         persistSyncConfig()
         syncBusy = true
         scope.launch {
-            runCatching { container.syncManager.sync(action) }
-                .onSuccess { snackbar.showSnackbar(it.message) }
-                .onFailure { snackbar.showSnackbar("同步失败：${it.message ?: "未知错误"}") }
+            val result = runCatching { container.syncManager.sync(action) }
             syncBusy = false
+            val failure = result.exceptionOrNull()
+            if (failure is RemoteBackupMissingException) {
+                val outcome = snackbar.showSnackbar(
+                    message = failure.message ?: "云端还没有 QuietNext 备份",
+                    actionLabel = "上传本地",
+                    withDismissAction = true,
+                )
+                if (outcome == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                    launchSync(SyncAction.UPLOAD)
+                }
+            } else if (failure != null) {
+                snackbar.showSnackbar("同步失败：${failure.message ?: "未知错误"}")
+            } else {
+                snackbar.showSnackbar(result.getOrThrow().message)
+            }
         }
     }
 
@@ -612,6 +627,13 @@ fun SettingsScreen(
                                 style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                 color = colors.secondaryText,
                             )
+                            if (syncProvider == "s3" && syncBucket.isNotBlank()) {
+                                Text(
+                                    "远端归档：s3://${syncBucket.trim().trim('/')}/${syncObjectKey(syncPrefix)}",
+                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    color = colors.tertiaryText,
+                                )
+                            }
                             if (syncProvider == "s3") {
                                 OutlinedTextField(
                                     value = syncBucket,
@@ -762,7 +784,9 @@ fun SettingsScreen(
                             color = colors.secondaryText,
                         )
                         Text(
-                            "覆盖云端会用本机整个资料库替换远端内容；覆盖本地与下载会用云端内容替换本机。覆盖本地前会先在应用备份目录保存本机备份，且所有覆盖操作都会再次确认。",
+                            "首次同步请使用「双向同步（合并）」或「上传本地」；云端尚无备份时，「下载云端」会提示并可一键上传本地。\n" +
+                                "Android 版同步使用整库归档 quietnext-backup.zip，不能直接读取 Windows 桌面版逐文件 S3 目录。\n" +
+                                "覆盖云端会用本机整个资料库替换远端内容；覆盖本地与下载会用云端内容替换本机。覆盖本地前会先在应用备份目录保存本机备份，且所有覆盖操作都会再次确认。",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.tertiaryText,
                         )

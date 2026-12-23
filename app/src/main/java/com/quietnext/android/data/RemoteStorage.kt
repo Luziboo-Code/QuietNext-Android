@@ -37,6 +37,14 @@ interface RemoteStorage {
 
 class RemoteStorageException(message: String) : IOException(message)
 
+class RemoteBackupMissingException(message: String) : IOException(message)
+
+internal const val SYNC_ARCHIVE_NAME = "quietnext-backup.zip"
+
+internal fun syncPrefix(prefix: String): String = prefix.trim().trim('/').ifBlank { "QuietNext" }
+
+internal fun syncObjectKey(prefix: String): String = "${syncPrefix(prefix)}/$SYNC_ARCHIVE_NAME"
+
 internal fun normalizeS3Endpoint(endpoint: String): URI {
     val raw = endpoint.trim().trimEnd('/')
     val withScheme = if (
@@ -50,12 +58,37 @@ internal fun normalizeS3Endpoint(endpoint: String): URI {
     return URI(withScheme)
 }
 
+internal data class S3Target(
+    val url: String,
+    val host: String,
+    val canonicalUri: String,
+)
+
+internal fun s3Target(endpoint: String, bucket: String, prefix: String): S3Target {
+    val uri = normalizeS3Endpoint(endpoint)
+    val hostName = uri.host ?: throw IllegalArgumentException("S3 端点缺少主机名")
+    val bucketName = bucket.trim().trim('/')
+    val portPart = if (uri.port > 0) ":${uri.port}" else ""
+    val awsVirtualHost = hostName == "s3.amazonaws.com" ||
+        (
+            hostName.startsWith("s3.") &&
+                (hostName.endsWith(".amazonaws.com") || hostName.endsWith(".amazonaws.com.cn"))
+            )
+    val host = if (awsVirtualHost) "$bucketName.$hostName$portPart" else "$hostName$portPart"
+    val basePath = uri.rawPath.orEmpty().trimEnd('/')
+    val objectKey = syncObjectKey(prefix)
+    val path = AwsV4Signer.canonicalUri(
+        if (awsVirtualHost) "$basePath/$objectKey" else "$basePath/$bucketName/$objectKey",
+    )
+    val scheme = uri.scheme.lowercase()
+    return S3Target(url = "$scheme://$host$path", host = host, canonicalUri = path)
+}
+
 class WebDavStorage(private val url: String, private val username: String, private val password: String, private val prefix: String) : RemoteStorage {
     override val label: String = "WebDAV"
 
     private val base: String = url.trim().trimEnd('/')
-    private val folder: String = prefix.trim().trim('/').ifBlank { "QuietNext" }
-    private val fileUrl: String = "$base/" + folder.split('/').joinToString("/") { AwsV4Signer.encodeRfc3986(it) } + "/quietnext-backup.zip"
+    private val fileUrl: String = "$base/" + syncObjectKey(prefix).split('/').joinToString("/") { AwsV4Signer.encodeRfc3986(it) }
 
     private fun authHeader(): String? {
         if (username.isBlank() && password.isBlank()) return null
@@ -74,8 +107,10 @@ class WebDavStorage(private val url: String, private val username: String, priva
         return connection
     }
 
+    private val foldersToEnsure: List<String> get() = syncPrefix(prefix).split('/').filter { it.isNotBlank() }
+
     private fun ensureFolder() {
-        val segments = folder.split('/').filter { it.isNotBlank() }
+        val segments = foldersToEnsure
         var current = base
         for (segment in segments) {
             current += "/" + AwsV4Signer.encodeRfc3986(segment)
@@ -135,17 +170,12 @@ class S3Storage(
 ) : RemoteStorage {
     override val label: String = "S3"
 
-    private val normalizedEndpoint: URI = normalizeS3Endpoint(endpoint)
-    private val key: String = prefix.trim().trim('/').ifBlank { "QuietNext" } + "/quietnext-backup.zip"
-    private val canonicalUri: String = AwsV4Signer.canonicalUri(
-        (normalizedEndpoint.rawPath.orEmpty().trimEnd('/')) + "/" + bucket + "/" + key,
-    )
-    private val host: String = normalizedEndpoint.host + if (normalizedEndpoint.port > 0) ":${normalizedEndpoint.port}" else ""
+    private val target: S3Target = s3Target(endpoint, bucket, prefix)
+    private val canonicalUri: String = target.canonicalUri
+    private val host: String = target.host
 
     private fun request(method: String, payload: ByteArray?, payloadHash: String): HttpURLConnection {
-        val scheme = normalizedEndpoint.scheme
-        val target = URL("$scheme://$host$canonicalUri")
-        val connection = target.openConnection() as HttpURLConnection
+        val connection = URL(target.url).openConnection() as HttpURLConnection
         val amzDate = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
             .withZone(ZoneOffset.UTC)
             .format(Instant.now())
@@ -182,7 +212,16 @@ class S3Storage(
         val connection = request("GET", null, emptyHash)
         try {
             val code = connection.responseCode
-            if (code == 404) return null
+            if (code == 404) {
+                val detail = errorSnippet(connection)
+                if (detail.contains("NoSuchBucket", ignoreCase = true)) {
+                    throw RemoteStorageException("S3 存储桶不存在或不可访问：${bucket.trim().trim('/')}")
+                }
+                if (detail.contains("AccessDenied", ignoreCase = true)) {
+                    throw RemoteStorageException("S3 访问被拒绝（HTTP 404）：${detail.take(180)}")
+                }
+                return null
+            }
             if (code !in 200..299) throw RemoteStorageException("S3 下载失败（HTTP $code）：${errorSnippet(connection)}")
             return connection.inputStream.use { it.readBytes() }
         } finally {
@@ -235,6 +274,16 @@ class SyncManager(
         }
     }
 
+    private fun remoteArchivePath(settings: AppSettings): String {
+        val key = syncObjectKey(settings.syncPrefix)
+        return when (settings.syncProvider) {
+            "s3" -> "s3://${settings.syncBucket.trim().trim('/')}/$key"
+            "webdav" -> settings.syncUrl.trim().trimEnd('/') + "/" +
+                key.split('/').joinToString("/") { AwsV4Signer.encodeRfc3986(it) }
+            else -> key
+        }
+    }
+
     suspend fun sync(action: SyncAction): SyncReport = withContext(Dispatchers.IO) {
         val settings = settingsStore.settings.value
         val storage = storageFor(settings)
@@ -255,7 +304,8 @@ class SyncManager(
                 SyncReport(true, false, localDocCount, localFolderCount, "已覆盖云端（${storage.label}）")
             }
             SyncAction.DOWNLOAD, SyncAction.OVERWRITE_LOCAL -> {
-                val remoteBytes = storage.download() ?: throw RemoteStorageException("云端没有找到 QuietNext 备份")
+                val remoteBytes = storage.download()
+                    ?: throw RemoteBackupMissingException("云端还没有 QuietNext 备份：${remoteArchivePath(settings)}")
                 val archive = BackupCodec.decodeArchive(remoteBytes)
                 repository.importArchive(archive, createPreBackup = true)
                 updateLastSync(now)
