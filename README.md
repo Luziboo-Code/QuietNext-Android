@@ -20,8 +20,8 @@
 
 ## GitHub 发布
 
-- 仓库：<https://github.com/Luziboo-Code/QuietNext-Android-Native>
-- 下载：<https://github.com/Luziboo-Code/QuietNext-Android-Native/releases/latest>
+- 仓库：<https://github.com/Luziboo-Code/QuietNext-Android>
+- 下载：<https://github.com/Luziboo-Code/QuietNext-Android/releases/latest>
 
 ## 构建
 
