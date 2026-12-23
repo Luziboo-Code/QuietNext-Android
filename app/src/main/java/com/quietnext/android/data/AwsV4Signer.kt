@@ -53,13 +53,18 @@ object AwsV4Signer {
         accessKey: String,
         secretKey: String,
         service: String = SERVICE,
+        extraSignedHeaders: Map<String, String> = emptyMap(),
     ): String {
         val date = amzDate.take(8)
-        val signedHeaders = "host;x-amz-content-sha256;x-amz-date"
-        val canonicalHeaders = buildString {
-            append("host:").append(host.trim()).append('\n')
-            append("x-amz-content-sha256:").append(payloadHash).append('\n')
-            append("x-amz-date:").append(amzDate).append('\n')
+        val headers = buildMap {
+            put("host", host.trim())
+            putAll(extraSignedHeaders.mapKeys { it.key.lowercase() })
+            put("x-amz-content-sha256", payloadHash)
+            put("x-amz-date", amzDate)
+        }
+        val signedHeaders = headers.keys.sorted().joinToString(";")
+        val canonicalHeaders = headers.keys.sorted().joinToString("") { name ->
+            "$name:${headers.getValue(name)}\n"
         }
         val canonicalRequest = listOf(
             method.uppercase(),

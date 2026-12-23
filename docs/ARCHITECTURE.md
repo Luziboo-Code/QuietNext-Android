@@ -88,23 +88,25 @@ ZIP 文件：
   - 同步任务在应用级作用域执行，不随设置页销毁/返回主页/切到后台而取消；同一时间只允许一个同步任务；成功/失败/超时后都会清除忙碌状态并更新结果。
   - 自动同步循环随 `QuietNextApp` 进程启动，每 10 秒检查；开启自动同步且距上次同步 ≥5 分钟时执行双向同步，勾选自动同步时立即执行一次，失败后 5 分钟内不重复尝试。
   - 设置页同步状态来自 `SyncCoordinator.state`，支持跨页面继续执行、分步进度（读取清单/附件/下载文档/合并/上传/更新索引）与“最近结果”显示。
-  - 增量同步：`windows-sync-state.json` 记录每个文档的远端元数据签名（路径+索引元信息+manifest 大小/修改时间/哈希）及附件的 manifest 签名/本地内容哈希；清单与状态一致时跳过文档/附件下载，本地附件与 manifest 哈希一致时也跳过下载，上传仅限本地有变化或云端缺失的对象。
-  - 网络性能与可靠性：对象连接超时 15 秒、读取超时 45 秒，整体同步 30 分钟超时；HTTP 请求成功后不主动 `disconnect`，复用长连接；云端清单并行读取，附件与文档下载/上传各以 6 路分批并发；瞬时连接中断/重置/超时自动重试最多 2 次；非 404 的网络/权限异常直接中止并反馈。
+  - 增量同步：`windows-sync-state.json` 记录每个文档的远端元数据签名（路径+索引元信息+manifest 大小/修改时间/哈希）、附件 manifest 签名、Windows 文件哈希与本地文件 stamp；清单与状态一致时跳过文档/附件下载，本地附件与 manifest 大小/哈希一致时也跳过下载，stamp 未变的附件不读取文件内容；上传仅限本地有变化或云端缺失的对象。
+  - 大附件处理：不再通过 `buildArchive()` 把全部本地附件读入内存；下载使用 `WindowsObjectStore.getToFile` 直接流式写入 `files/QuietNext/assets` 临时文件并原子替换，支持 HTTP Range 断点续传；上传按需逐个读取；同步后调用 `importSyncedLibrary` 仅更新数据库，不重写全部附件、不生成整库自动备份；本机独有文档/附件保留。
+  - 哈希兼容：`WindowsHash` 实现 Rust `DefaultHasher`（SipHash-1-3 零密钥），按 64 KiB 分块先写入 8 字节小端长度再写入块数据；manifest 原始 JSON 在解析前把超大 `hash` 数字转成字符串避免 Android `JSONObject` 的 double 精度丢失，写回时用 `BigInteger` 输出未加引号的无符号 64 位数字，并保留所有原有条目（含 `.quiet` 与 moves）。
+  - 网络性能与可靠性：对象连接超时 20 秒、读取超时 180 秒，整体同步 60 分钟超时；HTTP 请求成功后不主动 `disconnect`，复用长连接；云端清单并行读取，附件/文档下载与上传使用 worker 池（6 路）；瞬时连接中断/重置/超时自动重试最多 2 次（大附件用 Range 续传）；非 404 的网络/权限异常直接中止并反馈。
 - Windows 兼容远端：
   - 前缀（S3 与桌面版 `prefix` 一致，留空为根；WebDAV 直接使用目录 URL 为根）。
   - 文档：`<title>.xml`（DocxXML）↔ Android Markdown（`WindowsFormat` 转换）；`.md`/`.markdown`/`.mdown` 直接同步；`.excalidraw` 经 `BoardCodec` 转换。
   - 目录：真实文件夹路径；空文件夹通过 `.quiet/index.json` 中带 `/` 的条目保留。
   - 附件：`.assets/**` 与 Android 扁平资产目录按哈希安全名映射，文档中的 `.assets/...` 相对路径与 `asset://` 链接双向改写。
   - 元数据：`.quiet/index.json`（id/created/modified/pinned/starred/rating/order/root_order）；保留未知字段与未知文件。
-  - 同步清单：`.quietnext-sync/manifest.json`（version/updated/files: size/modified/hash）；保留未知文件条目。
-  - 本地增量状态：`files/QuietNext/windows-sync-state.json`（每篇文档本地/远端指纹、文件夹路径、资产映射）。
+  - 同步清单：`.quietnext-sync/manifest.json`（version/updated/files: size/modified/hash，hash 为无符号 64 位整数）；保留未知文件条目与 `moves`；只改写发生变化的条目。
+  - 本地增量状态：`files/QuietNext/windows-sync-state.json`（每篇文档本地/远端指纹与远端元数据签名、文件夹路径、资产映射、附件 manifest 签名、Windows 哈希与本地 stamp）。
   - 双向合并：按文档 ID + 本地上次指纹/远端指纹判定变更；冲突策略沿用保留双方/本机/云端/较新；支持覆盖本地/云端、下载合并、上传。
   - 不兼容项：Windows `.sqlite` 数据表文件原样保留但不导入；Android `TABLE` 与加密文档跳过；XML 内嵌白板/数据表以占位显示。
 - WebDAV：Basic Auth（用户名/密码），MKCOL 确保前缀目录，PUT/GET/DELETE 任意相对路径对象。
 - S3：HTTP PUT/GET/DELETE 对象，AWS Signature V4（host、x-amz-content-sha256、x-amz-date、Authorization）；自建 endpoint / MinIO 使用 path-style，AWS 主机使用 virtual-hosted-style；支持自定义 endpoint / region / bucket；404 区分 NoSuchBucket 与对象不存在。
 - 下载/覆盖本地缺少 Windows 同步目录时抛出专用提示（包含远端路径），设置页提供“上传本地”一键动作；首次同步引导使用上传或双向同步。
 - 冲突策略（保留双方/本机/云端/较新）在文档指纹双方均变化时生效；保留双方时保留本地并生成「（冲突副本）」。
-- 覆盖云端/本地与下载操作前确认；覆盖本地前自动在应用 backup 目录写当前本地备份。
+- 覆盖云端/本地与下载操作前确认；同步不再自动生成整库备份（避免每次重写大附件），本机独有文档/附件保留；手动导出 `.qnbackup` 与恢复备份功能仍保留。
 - 自动同步：SyncCoordinator 在应用进程存活期间每 10 秒检查一次，距上次成功同步 ≥5 分钟时执行双向同步；失败后 5 分钟内不重复尝试。
 
 ## 6. AI 与提醒
@@ -114,6 +116,6 @@ ZIP 文件：
 
 ## 7. 测试
 
-- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`、`WindowsFormatTest`（共 42 项）。
+- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`、`WindowsFormatTest`、`WindowsHashTest`（共 46 项）。
 - 运行：`:app:testDebugUnitTest`。
-- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传、`.assets` 链接映射，以及点击同步后返回主页仍继续完成、主页自动同步触发、分步进度显示、云端不可达快速失败并恢复按钮、未变化同步 0 文件传输、单个远端文档/附件变更仅传输单文件、本地附件变更仅上传单文件、模拟连接中断后自动重试成功；真实云厂商账号与真实 AI 密钥未配置，未做外部端到端验证。
+- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传、`.assets` 链接映射，以及点击同步后返回主页仍继续完成、主页自动同步触发、分步进度显示、云端不可达快速失败并恢复按钮、未变化同步 0 文件传输、单个远端文档/附件变更仅传输单文件、本地附件变更仅上传单文件、模拟连接中断后自动重试成功；真实 MinIO 桶（约 223 MB / 1705 对象）以隔离测试前缀 `__qn_android_test__/` 验证非 ASCII 路径 SigV4 下载、真实 manifest 无符号哈希解析与本地附件哈希匹配、双边增量 0/0、单文档远端变更仅下载 1 篇、Android 上传后 manifest 全为无引号整数且逐文件 Windows `DefaultHasher` 验算一致；测试对象均已清理，正式资料库未写入；真实 AI 密钥未配置。

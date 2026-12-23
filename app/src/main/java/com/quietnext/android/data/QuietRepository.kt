@@ -987,40 +987,7 @@ class QuietRepository(
                 }
                 File(staging, name).writeBytes(bytes)
             }
-            val validFolderIds = archive.bundle.folders.map { it.id }.toSet()
-            val foldersCleaned = archive.bundle.folders.map { folder ->
-                if (folder.parentId != null && folder.parentId !in validFolderIds) folder.copy(parentId = null) else folder
-            }
-            val docsCleaned = archive.bundle.documents.map { doc ->
-                val safeFolder = doc.folderId?.takeIf { it in validFolderIds }
-                val safeParent = doc.parentId?.takeIf { id -> archive.bundle.documents.any { it.id == id && it.id != doc.id } }
-                if (safeFolder != doc.folderId || safeParent != doc.parentId) doc.copy(folderId = safeFolder, parentId = safeParent) else doc
-            }
-            val validDocIds = docsCleaned.map { it.id }.toSet()
-            val comments = archive.bundle.comments.filter { it.documentId in validDocIds }
-            val versions = archive.bundle.versions.filter { it.documentId in validDocIds }
-            val events = archive.bundle.events.map { event ->
-                if (event.documentId != null && event.documentId !in validDocIds) event.copy(documentId = null) else event
-            }
-            val aiMessages = archive.bundle.aiMessages.map { message ->
-                if (message.documentId != null && message.documentId !in validDocIds) message.copy(documentId = null) else message
-            }
-            database.withTransaction {
-                commentDao.clear()
-                versionDao.clear()
-                aiMessageDao.clear()
-                eventDao.clear()
-                templateDao.clear()
-                documentDao.clear()
-                folderDao.clear()
-                if (foldersCleaned.isNotEmpty()) folderDao.upsertAll(foldersCleaned)
-                if (docsCleaned.isNotEmpty()) documentDao.upsertAll(docsCleaned)
-                if (comments.isNotEmpty()) commentDao.upsertAll(comments)
-                if (versions.isNotEmpty()) versionDao.upsertAll(versions)
-                if (events.isNotEmpty()) eventDao.upsertAll(events)
-                if (archive.bundle.templates.isNotEmpty()) templateDao.upsertAll(archive.bundle.templates)
-                if (aiMessages.isNotEmpty()) aiMessageDao.upsertAll(aiMessages)
-            }
+            applyBundleToDatabase(archive.bundle)
             paths.assets.listFiles()?.forEach { it.deleteRecursively() }
             staging.listFiles()?.forEach { file ->
                 val target = File(paths.assets, file.name)
@@ -1028,20 +995,61 @@ class QuietRepository(
                     file.copyTo(target, overwrite = true)
                 }
             }
-            ReminderScheduler.rescheduleAll(context)
         } finally {
             if (staging.exists()) staging.deleteRecursively()
         }
     }
 
-    suspend fun buildArchive(): LibraryArchive = withContext(Dispatchers.IO) {
+    suspend fun importSyncedLibrary(bundle: LibraryBundle) = withContext(Dispatchers.IO) {
+        applyBundleToDatabase(bundle)
+    }
+
+    private suspend fun applyBundleToDatabase(bundle: LibraryBundle) {
+        val validFolderIds = bundle.folders.map { it.id }.toSet()
+        val foldersCleaned = bundle.folders.map { folder ->
+            if (folder.parentId != null && folder.parentId !in validFolderIds) folder.copy(parentId = null) else folder
+        }
+        val docsCleaned = bundle.documents.map { doc ->
+            val safeFolder = doc.folderId?.takeIf { it in validFolderIds }
+            val safeParent = doc.parentId?.takeIf { id -> bundle.documents.any { it.id == id && it.id != doc.id } }
+            if (safeFolder != doc.folderId || safeParent != doc.parentId) doc.copy(folderId = safeFolder, parentId = safeParent) else doc
+        }
+        val validDocIds = docsCleaned.map { it.id }.toSet()
+        val comments = bundle.comments.filter { it.documentId in validDocIds }
+        val versions = bundle.versions.filter { it.documentId in validDocIds }
+        val events = bundle.events.map { event ->
+            if (event.documentId != null && event.documentId !in validDocIds) event.copy(documentId = null) else event
+        }
+        val aiMessages = bundle.aiMessages.map { message ->
+            if (message.documentId != null && message.documentId !in validDocIds) message.copy(documentId = null) else message
+        }
+        database.withTransaction {
+            commentDao.clear()
+            versionDao.clear()
+            aiMessageDao.clear()
+            eventDao.clear()
+            templateDao.clear()
+            documentDao.clear()
+            folderDao.clear()
+            if (foldersCleaned.isNotEmpty()) folderDao.upsertAll(foldersCleaned)
+            if (docsCleaned.isNotEmpty()) documentDao.upsertAll(docsCleaned)
+            if (comments.isNotEmpty()) commentDao.upsertAll(comments)
+            if (versions.isNotEmpty()) versionDao.upsertAll(versions)
+            if (events.isNotEmpty()) eventDao.upsertAll(events)
+            if (bundle.templates.isNotEmpty()) templateDao.upsertAll(bundle.templates)
+            if (aiMessages.isNotEmpty()) aiMessageDao.upsertAll(aiMessages)
+        }
+        ReminderScheduler.rescheduleAll(context)
+    }
+
+    suspend fun buildSyncBundle(): LibraryBundle = withContext(Dispatchers.IO) {
+        loadLibraryBundle()
+    }
+
+    private suspend fun loadLibraryBundle(): LibraryBundle {
         val active = documentDao.getActive()
         val trash = documentDao.getTrash()
-        val assets = paths.assets.listFiles()
-            ?.filter { it.isFile }
-            ?.associate { it.name to it.readBytes() }
-            .orEmpty()
-        val bundle = LibraryBundle(
+        return LibraryBundle(
             version = 1,
             exportedAt = now(),
             folders = folderDao.getAll(),
@@ -1052,7 +1060,44 @@ class QuietRepository(
             templates = templateDao.getAll(),
             aiMessages = aiMessageDao.getAll(),
         )
-        LibraryArchive(bundle, assets)
+    }
+
+    suspend fun buildArchive(): LibraryArchive = withContext(Dispatchers.IO) {
+        val assets = paths.assets.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(ASSET_TEMP_SUFFIX) }
+            ?.associate { it.name to it.readBytes() }
+            .orEmpty()
+        LibraryArchive(loadLibraryBundle(), assets)
+    }
+
+    fun listAssetFiles(): List<File> =
+        paths.assets.listFiles()?.filter { it.isFile && !it.name.endsWith(ASSET_TEMP_SUFFIX) }.orEmpty()
+
+    fun assetFile(name: String): File {
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) {
+            throw IllegalArgumentException("非法资源文件名：$name")
+        }
+        return File(paths.assets, name)
+    }
+
+    fun assetTempFile(name: String): File {
+        assetFile(name)
+        return File(paths.assets, ".$name$ASSET_TEMP_SUFFIX")
+    }
+
+    fun commitAssetTemp(name: String, temp: File): File {
+        val target = assetFile(name)
+        if (target.exists()) target.delete()
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            temp.delete()
+        }
+        return target
+    }
+
+    fun readAssetFile(name: String): ByteArray? {
+        val file = assetFile(name)
+        return if (file.isFile) file.readBytes() else null
     }
 
     suspend fun exportArchiveBytes(): ByteArray = BackupCodec.encodeArchive(buildArchive())
@@ -1170,6 +1215,7 @@ class QuietRepository(
         private const val MAX_TEXT_IMPORT_BYTES = 8 * 1024 * 1024
         private const val MAX_BACKUP_BYTES = 512L * 1024 * 1024
         private const val FOLDER_VERIFY_PLAIN = "quietnext-folder-check-v1"
+        private const val ASSET_TEMP_SUFFIX = ".qsync.tmp"
 
         private val WELCOME_GUIDE = """
 # 欢迎来到 QuietNext

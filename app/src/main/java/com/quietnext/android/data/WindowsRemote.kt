@@ -1,5 +1,6 @@
 package com.quietnext.android.data
 
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -13,6 +14,13 @@ interface WindowsObjectStore {
     fun get(path: String): ByteArray?
     fun put(path: String, bytes: ByteArray)
     fun delete(path: String)
+
+    fun getToFile(path: String, target: File, onProgress: (Long, Long) -> Unit = { _, _ -> }): Boolean {
+        val bytes = get(path) ?: return false
+        target.writeBytes(bytes)
+        onProgress(bytes.size.toLong(), bytes.size.toLong())
+        return true
+    }
 }
 
 private fun encodeRelativePath(path: String): String =
@@ -63,8 +71,8 @@ class WindowsWebDavStore(
         val target = "$base/${encodeRelativePath(path)}"
         val connection = URL(target).openConnection() as HttpURLConnection
         connection.requestMethod = method
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 45_000
+        connection.connectTimeout = 20_000
+        connection.readTimeout = 180_000
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         authHeader()?.let { connection.setRequestProperty("Authorization", it) }
@@ -173,7 +181,7 @@ class WindowsS3Store(
         return if (rootPrefix.isEmpty()) clean else "$rootPrefix/$clean"
     }
 
-    private fun request(method: String, path: String, payload: ByteArray?): HttpURLConnection {
+    private fun request(method: String, path: String, payload: ByteArray?, range: String? = null): HttpURLConnection {
         val target = s3TargetForKey(endpoint, bucket, fullKey(path))
         val connection = URL(target.url).openConnection() as HttpURLConnection
         val amzDate = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
@@ -190,15 +198,17 @@ class WindowsS3Store(
             region = region.ifBlank { "us-east-1" },
             accessKey = accessKey,
             secretKey = secretKey,
+            extraSignedHeaders = if (range != null) mapOf("range" to range) else emptyMap(),
         )
         connection.requestMethod = method
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 45_000
+        connection.connectTimeout = 20_000
+        connection.readTimeout = 180_000
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.setRequestProperty("x-amz-date", amzDate)
         connection.setRequestProperty("x-amz-content-sha256", payloadHash)
         connection.setRequestProperty("Authorization", authorization)
+        if (range != null) connection.setRequestProperty("Range", range)
         if (payload != null) {
             connection.setRequestProperty("Content-Type", "application/octet-stream")
             connection.setRequestProperty("Content-Length", payload.size.toString())
@@ -225,6 +235,57 @@ class WindowsS3Store(
                 throw RemoteStorageException("S3 下载失败（HTTP $code）：$detail")
             }
             connection.inputStream.use { it.readBytes() }
+        } catch (e: IOException) {
+            connection.disconnect()
+            throw e
+        }
+    }
+
+    override fun getToFile(path: String, target: File, onProgress: (Long, Long) -> Unit): Boolean = retryIo {
+        val existing = if (target.isFile) target.length() else 0L
+        val connection = request("GET", path, null, if (existing > 0) "bytes=$existing-" else null)
+        try {
+            val code = connection.responseCode
+            if (code == 404) {
+                val detail = readErrorSnippet(connection)
+                if (detail.contains("NoSuchBucket", ignoreCase = true)) {
+                    throw RemoteStorageException("S3 存储桶不存在或不可访问：$bucket")
+                }
+                if (detail.contains("AccessDenied", ignoreCase = true)) {
+                    throw RemoteStorageException("S3 访问被拒绝（HTTP 404）：${detail.take(180)}")
+                }
+                return@retryIo false
+            }
+            if (code == 416 && existing > 0) {
+                readErrorSnippet(connection)
+                return@retryIo true
+            }
+            if (code !in 200..299) {
+                val detail = readErrorSnippet(connection)
+                throw RemoteStorageException("S3 下载失败（HTTP $code）：$detail")
+            }
+            val append = existing > 0 && code == 206
+            if (!append && target.exists()) target.delete()
+            val total = connection.getHeaderField("Content-Range")
+                ?.substringAfter('/', "")?.toLongOrNull()
+                ?: connection.contentLengthLong.takeIf { it > 0 }?.let { if (append) existing + it else it }
+                ?: -1L
+            val parent = target.parentFile
+            if (parent != null) parent.mkdirs()
+            var copied = if (append) existing else 0L
+            connection.inputStream.use { input ->
+                java.io.FileOutputStream(target, append).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        copied += count
+                        onProgress(copied, total)
+                    }
+                }
+            }
+            true
         } catch (e: IOException) {
             connection.disconnect()
             throw e

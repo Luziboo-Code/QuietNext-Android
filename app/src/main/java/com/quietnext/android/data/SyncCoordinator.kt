@@ -97,7 +97,7 @@ class SyncCoordinator(
     companion object {
         const val AUTO_SYNC_INTERVAL = 5 * 60 * 1000L
         private const val AUTO_SYNC_CHECK_INTERVAL = 10_000L
-        private const val SYNC_TIMEOUT_MS = 30 * 60 * 1000L
+        private const val SYNC_TIMEOUT_MS = 60 * 60 * 1000L
     }
 }
 

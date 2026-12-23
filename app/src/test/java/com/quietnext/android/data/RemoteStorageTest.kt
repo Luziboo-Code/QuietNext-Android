@@ -3,6 +3,7 @@ package com.quietnext.android.data
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteStorageTest {
@@ -84,17 +85,55 @@ class RemoteStorageTest {
     @Test
     fun manifestEntryMatchesLocalAssetBytes() {
         val bytes = "local asset content".toByteArray(Charsets.UTF_8)
-        val entry = JSONObject().put("size", bytes.size.toLong()).put("modified", 1L).put("hash", 55L)
-        // The hash scheme below mirrors putManifestSig: first 8 SHA-256 bytes as a positive Long.
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-        var hash = 0L
-        for (i in 0 until 8) hash = (hash shl 8) or (digest[i].toLong() and 0xFF)
-        hash = hash and 0x7fffffffffffffffL
-        entry.put("hash", hash)
+        val hash = WindowsHash.ofBytes(bytes)
+        val entry = JSONObject().put("size", bytes.size.toLong()).put("modified", 1L).put("hash", hash)
         org.junit.Assert.assertTrue(manifestObjectMatchesBytes(entry, bytes))
         org.junit.Assert.assertFalse(manifestObjectMatchesBytes(entry, bytes + 1))
         org.junit.Assert.assertFalse(manifestObjectMatchesBytes(JSONObject(), bytes))
         org.junit.Assert.assertFalse(manifestObjectMatchesBytes(null, bytes))
+    }
+
+    @Test
+    fun sanitizesLargeManifestHashesAndWritesThemBackAsNumbers() {
+        val raw = """
+            {"files":{"a":{"size":169274,"modified":1797076609342692400,"hash":12964119685327252076}}}
+        """.trimIndent()
+        val parsed = JSONObject(sanitizeManifestJson(raw))
+        val entry = parsed.getJSONObject("files").getJSONObject("a")
+        assertEquals("12964119685327252076", manifestHashToken(entry))
+        val written = JSONObject().put("files", manifestFilesForWrite(parsed.getJSONObject("files"))).toString()
+        org.junit.Assert.assertTrue(written.contains("\"hash\":12964119685327252076"))
+        org.junit.Assert.assertFalse(written.contains("\"hash\":\"129641"))
+        org.junit.Assert.assertFalse(manifestObjectMatchesValues(entry, 169274, "15802767753730358020"))
+    }
+
+    @Test
+    fun signsRangeHeaderForResumableDownloads() {
+        val base = AwsV4Signer.sign(
+            method = "GET",
+            canonicalUri = "/bucket/file.bin",
+            canonicalQuery = "",
+            host = "127.0.0.1:9000",
+            payloadHash = AwsV4Signer.sha256Hex(""),
+            amzDate = "20261224T000000Z",
+            region = "cn-north-1",
+            accessKey = "key",
+            secretKey = "secret",
+        )
+        val ranged = AwsV4Signer.sign(
+            method = "GET",
+            canonicalUri = "/bucket/file.bin",
+            canonicalQuery = "",
+            host = "127.0.0.1:9000",
+            payloadHash = AwsV4Signer.sha256Hex(""),
+            amzDate = "20261224T000000Z",
+            region = "cn-north-1",
+            accessKey = "key",
+            secretKey = "secret",
+            extraSignedHeaders = mapOf("Range" to "bytes=100-"),
+        )
+        assertNotEquals(base, ranged)
+        assertTrue(ranged.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"))
     }
 
     @Test
