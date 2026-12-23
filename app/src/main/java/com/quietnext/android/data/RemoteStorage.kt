@@ -69,7 +69,8 @@ class SyncManager(
 ) {
     private val windowsSync: WindowsSyncManager by lazy { WindowsSyncManager(repository, settingsStore) }
 
-    suspend fun sync(action: SyncAction): SyncReport = windowsSync.sync(action)
+    suspend fun sync(action: SyncAction, onProgress: (String) -> Unit = {}): SyncReport =
+        windowsSync.sync(action, onProgress)
 }
 
 fun AppSettings.syncSummary(): String {

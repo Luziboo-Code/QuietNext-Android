@@ -42,8 +42,8 @@ class WindowsWebDavStore(
         val target = "$base/${encodeRelativePath(path)}"
         val connection = URL(target).openConnection() as HttpURLConnection
         connection.requestMethod = method
-        connection.connectTimeout = 20_000
-        connection.readTimeout = 90_000
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 30_000
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         authHeader()?.let { connection.setRequestProperty("Authorization", it) }
@@ -146,8 +146,8 @@ class WindowsS3Store(
             secretKey = secretKey,
         )
         connection.requestMethod = method
-        connection.connectTimeout = 20_000
-        connection.readTimeout = 90_000
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 30_000
         connection.instanceFollowRedirects = false
         connection.useCaches = false
         connection.setRequestProperty("x-amz-date", amzDate)

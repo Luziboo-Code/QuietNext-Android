@@ -85,9 +85,10 @@ ZIP 文件：
 ## 5. 同步
 
 - 仅提供 Windows 兼容逐文件目录同步（应用级 `SyncCoordinator` + 应用 `applicationScope`）：
-  - 同步任务在应用级作用域执行，不随设置页销毁/返回主页/切到后台而取消；同一时间只允许一个同步任务。
+  - 同步任务在应用级作用域执行，不随设置页销毁/返回主页/切到后台而取消；同一时间只允许一个同步任务；成功/失败/超时后都会清除忙碌状态并更新结果。
   - 自动同步循环随 `QuietNextApp` 进程启动，每 10 秒检查；开启自动同步且距上次同步 ≥5 分钟时执行双向同步，勾选自动同步时立即执行一次，失败后 5 分钟内不重复尝试。
-  - 设置页同步状态来自 `SyncCoordinator.state`，支持跨页面继续执行与“最近结果”显示。
+  - 设置页同步状态来自 `SyncCoordinator.state`，支持跨页面继续执行、分步进度（读取清单/附件/下载文档/合并/上传/更新索引）与“最近结果”显示。
+  - 网络可靠性：对象连接超时 15 秒、读取超时 30 秒，整体同步 5 分钟超时；云端清单/附件/文档按 4 路分批并发读取；非 404 的网络/权限异常直接中止并反馈，不再吞异常导致长时间停留在“同步中”。
 - Windows 兼容远端：
   - 前缀（S3 与桌面版 `prefix` 一致，留空为根；WebDAV 直接使用目录 URL 为根）。
   - 文档：`<title>.xml`（DocxXML）↔ Android Markdown（`WindowsFormat` 转换）；`.md`/`.markdown`/`.mdown` 直接同步；`.excalidraw` 经 `BoardCodec` 转换。
@@ -114,4 +115,4 @@ ZIP 文件：
 
 - JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`、`WindowsFormatTest`（共 38 项）。
 - 运行：`:app:testDebugUnitTest`。
-- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传、`.assets` 链接映射，以及点击同步后返回主页仍继续完成、主页自动同步触发；真实云厂商账号与真实 AI 密钥未配置，未做外部端到端验证。
+- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传、`.assets` 链接映射，以及点击同步后返回主页仍继续完成、主页自动同步触发、分步进度显示、云端不可达快速失败并恢复按钮；真实云厂商账号与真实 AI 密钥未配置，未做外部端到端验证。

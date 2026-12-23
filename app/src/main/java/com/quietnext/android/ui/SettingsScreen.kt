@@ -799,6 +799,13 @@ fun SettingsScreen(
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.secondaryText,
                         )
+                        if (syncState.busy) {
+                            Text(
+                                "同步进度：${syncState.progress ?: "同步中…"}",
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                color = colors.primary,
+                            )
+                        }
                         syncState.message?.let { message ->
                             Text(
                                 "最近结果：$message",

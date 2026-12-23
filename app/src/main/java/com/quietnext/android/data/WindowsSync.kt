@@ -1,6 +1,9 @@
 package com.quietnext.android.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -10,6 +13,7 @@ import java.util.UUID
 private const val WIN_INDEX = ".quiet/index.json"
 private const val WIN_FORMAT = ".quiet/format.json"
 private const val WIN_MANIFEST = ".quietnext-sync/manifest.json"
+private const val DOWNLOAD_CONCURRENCY = 4
 
 private data class WinMeta(
     val id: String,
@@ -140,14 +144,16 @@ class WindowsSyncManager(
 ) {
     private val stateFile: File = File(repository.paths.root, "windows-sync-state.json")
 
-    suspend fun sync(action: SyncAction): SyncReport = withContext(Dispatchers.IO) {
+    suspend fun sync(action: SyncAction, onProgress: (String) -> Unit = {}): SyncReport = withContext(Dispatchers.IO) {
         val settings = settingsStore.settings.value
         val store = windowsObjectStore(settings)
         val label = windowsRemoteLabel(settings)
+        onProgress("读取本地资料库…")
         val local = repository.buildArchive()
         val state = loadState()
         val assetMap = AssetMap(state.assets)
-        val remote = loadRemote(store, assetMap, state)
+        val remote = loadRemote(store, assetMap, state, onProgress)
+        onProgress("合并本地与云端…")
 
         if (remote.empty && (action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL)) {
             throw RemoteBackupMissingException(
@@ -162,7 +168,8 @@ class WindowsSyncManager(
         val replaceRemote = action == SyncAction.OVERWRITE_REMOTE
 
         if (replaceLocal) {
-            val result = overwriteLocal(local, remote, assetMap, label, action, state, now)
+            onProgress("写入本地资料库…")
+            val result = overwriteLocal(local, remote, assetMap, label, action, state, now, onProgress)
             saveState(result.second)
             return@withContext result.first
         }
@@ -524,8 +531,11 @@ class WindowsSyncManager(
         // Prepare asset cloud paths and upload assets first.
         if (uploadEnabled) {
             val nowSec = now / 1000
+            var assetIndex = 0
             for (localName in assetUploads) {
                 val bytes = finalAssets[localName] ?: continue
+                assetIndex++
+                onProgress("上传附件 $assetIndex/${assetUploads.size}")
                 val cloudPath = assetMap.cloudFor(localName)
                 store.put(cloudPath, bytes)
                 putManifestSig(manifestFiles, cloudPath, bytes, now)
@@ -606,6 +616,7 @@ class WindowsSyncManager(
             }
             // Index file.
             if (remoteFilesChanged || remote.indexBytes == null) {
+                onProgress("更新云端索引…")
                 val indexBytes = (remoteIndex.toString(2) + "\n").toByteArray(Charsets.UTF_8)
                 store.put(WIN_INDEX, indexBytes)
                 putManifestSig(manifestFiles, WIN_INDEX, indexBytes, now)
@@ -613,7 +624,10 @@ class WindowsSyncManager(
             }
             // Document uploads.
             val assetCloudPath: (String) -> String = { local -> assetMap.cloudFor(local) }
+            var uploadIndex = 0
             for (plan in uploads.values) {
+                uploadIndex++
+                onProgress("上传文档 $uploadIndex/${uploads.size}")
                 val bytes = serializeUpload(plan, assetCloudPath)
                 store.put(plan.path, bytes)
                 putManifestSig(manifestFiles, plan.path, bytes, plan.doc.updatedAt)
@@ -630,6 +644,7 @@ class WindowsSyncManager(
             }
             // Write manifest.
             if (remoteFilesChanged || remote.manifest == null) {
+                onProgress("更新云端同步清单…")
                 manifestRoot.put("version", 1)
                 manifestRoot.put("updated", nowSec)
                 manifestRoot.put("files", manifestFiles)
@@ -649,6 +664,7 @@ class WindowsSyncManager(
 
         val finalDocsList = finalDocsById.values.toList()
         if (localChanged) {
+            onProgress("更新本机资料库…")
             val bundle = LibraryBundle(
                 version = 1,
                 exportedAt = now,
@@ -726,6 +742,7 @@ class WindowsSyncManager(
         action: SyncAction,
         state: StoredState,
         now: Long,
+        onProgress: (String) -> Unit,
     ): Pair<SyncReport, StoredState> {
         val finalFolders = LinkedHashMap<String, FolderEntity>()
         val pathToId = HashMap<String, String>()
@@ -820,7 +837,13 @@ class WindowsSyncManager(
         return report to newState
     }
 
-    private fun loadRemote(store: WindowsObjectStore, assetMap: AssetMap, state: StoredState): RemoteWindowsBundle {
+    private suspend fun loadRemote(
+        store: WindowsObjectStore,
+        assetMap: AssetMap,
+        state: StoredState,
+        onProgress: (String) -> Unit,
+    ): RemoteWindowsBundle {
+        onProgress("读取云端清单…")
         val indexBytes = store.get(WIN_INDEX)
         val index = indexBytes?.let { runCatching { JSONObject(String(it, Charsets.UTF_8)) }.getOrNull() } ?: JSONObject()
         val manifestBytes = store.get(WIN_MANIFEST)
@@ -839,10 +862,12 @@ class WindowsSyncManager(
         // Assets listed in the Windows manifest.
         val assets = LinkedHashMap<String, ByteArray>()
         val assetKeys = manifestFiles.keys().asSequence().filter { WindowsFormat.isAssetPath(it) }.toList()
-        for (cloudPath in assetKeys) {
-            val bytes = runCatching { store.get(cloudPath) }.getOrNull() ?: continue
-            assets[cloudPath] = bytes
-            assetMap.localFor(cloudPath)
+        if (assetKeys.isNotEmpty()) {
+            val fetchedAssets = downloadInBatches(store, assetKeys, "读取附件", onProgress)
+            for ((cloudPath, bytes) in fetchedAssets) {
+                assets[cloudPath] = bytes
+                assetMap.localFor(cloudPath)
+            }
         }
 
         // Candidate document paths from manifest and index.
@@ -852,6 +877,25 @@ class WindowsSyncManager(
         }
         index.keys().asSequence().forEach { path ->
             if (!path.endsWith("/") && !WindowsFormat.isInternalPath(path) && WindowsFormat.isDocumentPath(path)) candidates.add(path)
+        }
+
+        val formats = LinkedHashMap<String, WindowsDocFormat>()
+        val docPaths = mutableListOf<String>()
+        var skippedRemoteTables = 0
+        for (path in candidates) {
+            val format = WindowsFormat.formatOf(path) ?: continue
+            if (format == WindowsDocFormat.SQLITE) {
+                // Leave Windows data tables untouched for the desktop app.
+                skippedRemoteTables++
+                continue
+            }
+            formats[path] = format
+            docPaths.add(path)
+        }
+        val docBytes = if (docPaths.isNotEmpty()) {
+            downloadInBatches(store, docPaths, "下载文档", onProgress)
+        } else {
+            emptyMap()
         }
 
         val docs = mutableListOf<RemoteWindowsDoc>()
@@ -875,16 +919,9 @@ class WindowsSyncManager(
             }
         }
 
-        val skipped = 0
-        var skippedRemoteTables = 0
-        for (path in candidates) {
-            val format = WindowsFormat.formatOf(path) ?: continue
-            if (format == WindowsDocFormat.SQLITE) {
-                // Leave Windows data tables untouched for the desktop app.
-                skippedRemoteTables++
-                continue
-            }
-            val bytes = runCatching { store.get(path) }.getOrNull() ?: continue
+        for (path in docPaths) {
+            val format = formats[path] ?: continue
+            val bytes = docBytes[path] ?: continue
             val metaObj = index.optJSONObject(path)
             val manifestObj = manifestFiles.optJSONObject(path)
             val meta = parseMeta(metaObj, indexById.entries.firstOrNull { it.value == path }?.key ?: stableId("doc:$path"))
@@ -974,6 +1011,29 @@ class WindowsSyncManager(
             skippedCount = skippedRemoteTables,
             empty = empty,
         )
+    }
+
+    private suspend fun downloadInBatches(
+        store: WindowsObjectStore,
+        paths: List<String>,
+        label: String,
+        onProgress: (String) -> Unit,
+    ): LinkedHashMap<String, ByteArray> = coroutineScope {
+        val result = LinkedHashMap<String, ByteArray>()
+        var index = 0
+        while (index < paths.size) {
+            val end = minOf(index + DOWNLOAD_CONCURRENCY, paths.size)
+            val chunk = paths.subList(index, end)
+            val fetched = chunk.map { path ->
+                async { path to store.get(path) }
+            }.awaitAll()
+            for ((path, bytes) in fetched) {
+                if (bytes != null) result[path] = bytes
+            }
+            index = end
+            onProgress("$label ${minOf(index, paths.size)}/${paths.size}")
+        }
+        result
     }
 
     private fun computeLocalFolderPaths(
