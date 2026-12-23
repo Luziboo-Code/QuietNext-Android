@@ -90,6 +90,7 @@ ZIP 文件：
   - 设置页同步状态来自 `SyncCoordinator.state`，支持跨页面继续执行、分步进度（读取清单/附件/下载文档/合并/上传/更新索引）与“最近结果”显示。
   - 增量同步：`windows-sync-state.json` 记录每个文档的远端元数据签名（路径+索引元信息+manifest 大小/修改时间/哈希）、附件 manifest 签名、Windows 文件哈希与本地文件 stamp；清单与状态一致时跳过文档/附件下载，本地附件与 manifest 大小/哈希一致时也跳过下载，stamp 未变的附件不读取文件内容；上传仅限本地有变化或云端缺失的对象。
   - 大附件处理：不再通过 `buildArchive()` 把全部本地附件读入内存；下载使用 `WindowsObjectStore.getToFile` 直接流式写入 `files/QuietNext/assets` 临时文件并原子替换，支持 HTTP Range 断点续传；上传按需逐个读取；同步后调用 `importSyncedLibrary` 仅更新数据库，不重写全部附件、不生成整库自动备份；本机独有文档/附件保留。
+  - 首轮体验：先下载文档并写入资料库（界面可立即浏览），再流式下载缺失附件；进度显示附件数量、MB、实时速度与剩余时间；上传本地/覆盖云端动作不会下载仅远端存在的附件；`.assets/thumbs/` 是 Windows 端预览缩略图缓存，Android 保留其 manifest 条目但不下载。
   - 哈希兼容：`WindowsHash` 实现 Rust `DefaultHasher`（SipHash-1-3 零密钥），按 64 KiB 分块先写入 8 字节小端长度再写入块数据；manifest 原始 JSON 在解析前把超大 `hash` 数字转成字符串避免 Android `JSONObject` 的 double 精度丢失，写回时用 `BigInteger` 输出未加引号的无符号 64 位数字，并保留所有原有条目（含 `.quiet` 与 moves）。
   - 网络性能与可靠性：对象连接超时 20 秒、读取超时 180 秒，整体同步 60 分钟超时；HTTP 请求成功后不主动 `disconnect`，复用长连接；云端清单并行读取，附件/文档下载与上传使用 worker 池（6 路）；瞬时连接中断/重置/超时自动重试最多 2 次（大附件用 Range 续传）；非 404 的网络/权限异常直接中止并反馈。
 - Windows 兼容远端：
@@ -116,6 +117,6 @@ ZIP 文件：
 
 ## 7. 测试
 
-- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`、`WindowsFormatTest`、`WindowsHashTest`（共 46 项）。
+- JVM 单元测试：`CryptoTest`、`MarkdownParserTest`、`TableCodecTest`、`BoardCodecTest`、`MarkdownEditingTest`、`ImportUtilsTest`、`BackupCodecTest`、`InitialSeedPolicyTest`、`RemoteStorageTest`、`WindowsFormatTest`、`WindowsHashTest`（共 47 项）。
 - 运行：`:app:testDebugUnitTest`。
-- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传、`.assets` 链接映射，以及点击同步后返回主页仍继续完成、主页自动同步触发、分步进度显示、云端不可达快速失败并恢复按钮、未变化同步 0 文件传输、单个远端文档/附件变更仅传输单文件、本地附件变更仅上传单文件、模拟连接中断后自动重试成功；真实 MinIO 桶（约 223 MB / 1705 对象）以隔离测试前缀 `__qn_android_test__/` 验证非 ASCII 路径 SigV4 下载、真实 manifest 无符号哈希解析与本地附件哈希匹配、双边增量 0/0、单文档远端变更仅下载 1 篇、Android 上传后 manifest 全为无引号整数且逐文件 Windows `DefaultHasher` 验算一致；测试对象均已清理，正式资料库未写入；真实 AI 密钥未配置。
+- 手工验证：MuMu（Android 15，900×1600@320dpi）竖屏与横屏，覆盖欢迎页、主页/侧栏、编辑器读写与键盘输入、表格四视图、画板绘制/拖动/撤销、日历、设置与主题切换、Release 版核心页面。S3 使用本地 HTTP S3 兼容模拟服务验证 SigV4 上传/下载/双向同步与空云端提示-一键上传；Windows 兼容同步使用原版示例库（14 篇文档、2 个文件夹、7 个附件）验证云端拉取、Android 编辑回写 DocxXML、Android 新文档写成 `.md`、Windows 修改回传、`.assets` 链接映射，以及点击同步后返回主页仍继续完成、主页自动同步触发、分步进度显示、云端不可达快速失败并恢复按钮、未变化同步 0 文件传输、单个远端文档/附件变更仅传输单文件、本地附件变更仅上传单文件、模拟连接中断后自动重试成功；真实 MinIO 桶（约 223 MB / 1705 对象）以隔离测试前缀 `__qn_android_test__/` 验证非 ASCII 路径 SigV4 下载、真实 manifest 无符号哈希解析与本地附件哈希匹配、双边增量 0/0、单文档远端变更仅下载 1 篇、Android 上传后 manifest 全为无引号整数且逐文件 Windows `DefaultHasher` 验算一致；测试对象均已清理，正式资料库未写入；本地 WebDAV 模拟进一步验证文档先写入主页（附件延迟期间即可看到文档）、`.assets/thumbs/` 不被请求、附件下载进度显示；真实 AI 密钥未配置。

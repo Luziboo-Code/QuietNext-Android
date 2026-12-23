@@ -108,6 +108,14 @@ class RemoteStorageTest {
     }
 
     @Test
+    fun skipsWindowsThumbnailCacheAssets() {
+        assertTrue(isSyncedAssetPath(".assets/7af34bc7-6eae-4c69-8bcc-9781eef684f3.jpg"))
+        assertTrue(isSyncedAssetPath(".assets/files/id/document.pdf"))
+        org.junit.Assert.assertFalse(isSyncedAssetPath(".assets/thumbs/dabb2f02b10e1e80/page.png"))
+        org.junit.Assert.assertFalse(isSyncedAssetPath("Personal/note.xml"))
+    }
+
+    @Test
     fun signsRangeHeaderForResumableDownloads() {
         val base = AwsV4Signer.sign(
             method = "GET",

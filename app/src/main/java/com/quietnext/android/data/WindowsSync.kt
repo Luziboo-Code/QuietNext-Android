@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.math.BigInteger
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -21,6 +22,10 @@ private const val WIN_FORMAT = ".quiet/format.json"
 private const val WIN_MANIFEST = ".quietnext-sync/manifest.json"
 private const val DOWNLOAD_CONCURRENCY = 6
 private const val UPLOAD_CONCURRENCY = 6
+private const val THUMB_ASSET_PREFIX = ".assets/thumbs/"
+
+internal fun isSyncedAssetPath(path: String): Boolean =
+    WindowsFormat.isAssetPath(path) && !path.startsWith(THUMB_ASSET_PREFIX)
 
 internal data class WinMeta(
     val id: String,
@@ -82,9 +87,10 @@ private data class RemoteWindowsBundle(
     val skippedCount: Int,
     val empty: Boolean,
     val assetSigs: Map<String, String>,
-    val assetHashes: Map<String, String>,
+    val assetHashes: MutableMap<String, String>,
     val remoteAssetLocalNames: Set<String>,
-    val downloadedAssetNames: Set<String>,
+    val assetDownloads: List<Pair<String, String>>,
+    val expectedAssetBytes: Long,
 )
 
 private data class StoredDocState(
@@ -195,6 +201,7 @@ class WindowsSyncManager(
         val replaceRemote = action == SyncAction.OVERWRITE_REMOTE
 
         if (replaceLocal) {
+            downloadRemoteAssets(store, remote, onProgress)
             onProgress("写入本地资料库…")
             val result = overwriteLocal(localBundle, remote, assetMap, label, action, state, now, onProgress)
             saveState(result.second)
@@ -510,7 +517,8 @@ class WindowsSyncManager(
         // (remote.folders already includes implicit folders from loadRemote.)
 
         // Assets: large files are streamed to disk by loadRemote; decide which local files need uploading.
-        val knownAssetHashes = LinkedHashMap<String, String>().apply { putAll(remote.assetHashes) }
+        val knownAssetHashes = remote.assetHashes
+        val pendingDownloadClouds = remote.assetDownloads.mapTo(mutableSetOf()) { it.first }
         val assetFiles = repository.listAssetFiles().associateBy { it.name }
         var uploadedAssets = 0
         val uploadedAssetClouds = LinkedHashSet<String>()
@@ -521,6 +529,7 @@ class WindowsSyncManager(
             } else {
                 for ((localName, file) in assetFiles) {
                     val cloudPath = assetMap.cloudFor(localName)
+                    if (cloudPath in pendingDownloadClouds) continue
                     val stamp = assetStamp(file)
                     val hash = knownAssetHashes[cloudPath]
                         ?: state.assetHashes[cloudPath]?.takeIf { it.isNotBlank() && state.assetStamps[cloudPath] == stamp }
@@ -712,6 +721,8 @@ class WindowsSyncManager(
             repository.importSyncedLibrary(bundle)
         }
 
+        downloadRemoteAssets(store, remote, onProgress)
+
         // Build new sync state.
         val newDocsState = LinkedHashMap<String, StoredDocState>()
         for ((id, remoteInfo) in finalRemoteDocs) {
@@ -776,11 +787,12 @@ class WindowsSyncManager(
         if (skippedLocalCount > 0) suffixParts.add("跳过 $skippedLocalCount 个 Android 数据表/加密文档")
         if (remote.skippedCount > 0) suffixParts.add("跳过 ${remote.skippedCount} 个 Windows 数据表文件")
         val suffix = if (suffixParts.isEmpty()) "" else "；" + suffixParts.joinToString("，")
+        val assetSuffix = if (remote.assetDownloads.isNotEmpty()) "，下载附件 ${remote.assetDownloads.size} 个" else ""
         val message = when (action) {
             SyncAction.UPLOAD -> "已上传到 ${store.label}（Windows 兼容目录）$suffix"
             SyncAction.OVERWRITE_REMOTE -> "已用本机覆盖 Windows 云端目录（${store.label}）$suffix"
-            SyncAction.DOWNLOAD -> "已从 ${store.label} 读取 Windows 同步目录：下载 $downloadedDocs 篇$suffix"
-            SyncAction.BIDIRECTIONAL -> "Windows 兼容同步完成：上传 $uploadedDocs 篇，下载 $downloadedDocs 篇$suffix"
+            SyncAction.DOWNLOAD -> "已从 ${store.label} 读取 Windows 同步目录：下载 $downloadedDocs 篇$assetSuffix$suffix"
+            SyncAction.BIDIRECTIONAL -> "Windows 兼容同步完成：上传 $uploadedDocs 篇，下载 $downloadedDocs 篇$assetSuffix$suffix"
             SyncAction.OVERWRITE_LOCAL -> "已用 Windows 云端目录覆盖本地（${store.label}）$suffix"
         }
         SyncReport(
@@ -961,8 +973,9 @@ class WindowsSyncManager(
         val assetSigs = LinkedHashMap<String, String>()
         val assetHashes = LinkedHashMap<String, String>()
         val remoteAssetLocalNames = LinkedHashSet<String>()
-        val downloadedAssetNames = LinkedHashSet<String>()
-        val assetKeys = manifestFiles.keys().asSequence().filter { WindowsFormat.isAssetPath(it) }.toList()
+        val assetKeys = manifestFiles.keys().asSequence()
+            .filter { isSyncedAssetPath(it) }
+            .toList()
         val assetDownloads = mutableListOf<Pair<String, String>>()
         for (cloudPath in assetKeys) {
             val manifestObj = manifestFiles.optJSONObject(cloudPath)
@@ -1006,28 +1019,16 @@ class WindowsSyncManager(
                 else -> false
             }
             val skip = when {
-                file == null -> false
                 action == SyncAction.UPLOAD || action == SyncAction.OVERWRITE_REMOTE -> true
+                file == null -> false
                 matchesRemote -> true
                 action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL -> remoteUnchanged && localSameAsState
                 else -> remoteUnchanged
             }
             if (!skip) assetDownloads.add(cloudPath to localName)
         }
-        if (assetDownloads.isNotEmpty()) {
-            val expectedBytes = assetDownloads.sumOf { (cloudPath, _) ->
-                manifestFiles.optJSONObject(cloudPath)?.optLong("size", 0L) ?: 0L
-            }
-            downloadAssetsInPool(store, assetDownloads, expectedBytes, onProgress)
-            for ((cloudPath, localName) in assetDownloads) {
-                val manifestHash = manifestHashToken(manifestFiles.optJSONObject(cloudPath))
-                assetHashes[cloudPath] = if (manifestHash.isNotBlank()) {
-                    manifestHash
-                } else {
-                    repository.assetFile(localName).takeIf { it.isFile }?.let { WindowsHash.ofFile(it) }.orEmpty()
-                }
-                downloadedAssetNames.add(localName)
-            }
+        val expectedAssetBytes = assetDownloads.sumOf { (cloudPath, _) ->
+            manifestFiles.optJSONObject(cloudPath)?.optLong("size", 0L) ?: 0L
         }
 
         // Candidate document paths from manifest and index.
@@ -1215,8 +1216,28 @@ class WindowsSyncManager(
             assetSigs = assetSigs,
             assetHashes = assetHashes,
             remoteAssetLocalNames = remoteAssetLocalNames,
-            downloadedAssetNames = downloadedAssetNames,
+            assetDownloads = assetDownloads,
+            expectedAssetBytes = expectedAssetBytes,
         )
+    }
+
+    private suspend fun downloadRemoteAssets(
+        store: WindowsObjectStore,
+        remote: RemoteWindowsBundle,
+        onProgress: (String) -> Unit,
+    ) {
+        if (remote.assetDownloads.isEmpty()) return
+        onProgress("文档已更新，开始下载附件 ${remote.assetDownloads.size} 个…")
+        downloadAssetsInPool(store, remote.assetDownloads, remote.expectedAssetBytes, onProgress)
+        for ((cloudPath, localName) in remote.assetDownloads) {
+            val manifestHash = manifestHashToken(remote.manifestFiles.optJSONObject(cloudPath))
+            val hash = if (manifestHash.isNotBlank()) {
+                manifestHash
+            } else {
+                repository.assetFile(localName).takeIf { it.isFile }?.let { WindowsHash.ofFile(it) }.orEmpty()
+            }
+            if (hash.isNotBlank()) remote.assetHashes[cloudPath] = hash
+        }
     }
 
     private suspend fun downloadInBatches(
@@ -1262,15 +1283,25 @@ class WindowsSyncManager(
         val completed = AtomicInteger(0)
         val downloadedBytes = AtomicLong(0)
         val lastReportAt = AtomicLong(0)
+        val startedAt = System.currentTimeMillis()
         fun report(copied: Long, force: Boolean) {
             val done = completed.get()
             val now = System.currentTimeMillis()
-            if (!force && now - lastReportAt.get() < 250) return
+            if (!force && now - lastReportAt.get() < 500) return
             lastReportAt.set(now)
-            val mbDone = downloadedBytes.get() / (1024L * 1024L)
-            val mbTotal = expectedBytes / (1024L * 1024L)
-            val extra = if (copied > 0) " · 当前 ${copied / 1024L} KB" else ""
-            onProgress("读取附件 $done/${items.size}（$mbDone/$mbTotal MB$extra）")
+            val elapsed = (now - startedAt).coerceAtLeast(1L)
+            val speed = downloadedBytes.get() * 1000L / elapsed
+            val doneBytes = downloadedBytes.get()
+            val mbDone = String.format(Locale.US, "%.1f", doneBytes / (1024.0 * 1024.0))
+            val mbTotal = String.format(Locale.US, "%.1f", expectedBytes / (1024.0 * 1024.0))
+            val speedText = if (speed > 0) " · ${speed / 1024L} KB/s" else ""
+            val etaText = if (speed > 0 && expectedBytes > doneBytes) {
+                val etaMinutes = ((expectedBytes - doneBytes) / speed + 59) / 60
+                " · 剩余约 ${maxOf(1L, etaMinutes)} 分钟"
+            } else {
+                ""
+            }
+            onProgress("读取附件 $done/${items.size}（$mbDone/$mbTotal MB$speedText$etaText）")
         }
         report(0, true)
         coroutineScope {

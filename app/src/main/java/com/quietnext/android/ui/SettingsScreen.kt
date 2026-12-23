@@ -817,7 +817,7 @@ fun SettingsScreen(
                             "直接读写桌面版云端目录（.xml / .md / .excalidraw、.assets、.quiet/index.json、.quietnext-sync/manifest.json）。\n" +
                                 "首次同步：云端已有 Windows 文档可点「下载云端」合并，或点「覆盖本地」拉取；云端为空可点「双向同步（合并）」或「上传本地」。\n" +
                                 "同步在应用级后台作用域执行：点击同步后返回主页或切到后台仍会继续完成；自动同步每 5 分钟在应用进程运行期间执行。\n" +
-                                "Android 数据表与加密文档暂不参与同步，会保留在本机/云端但被跳过。\n" +
+                                "Android 数据表与加密文档暂不参与同步，会保留在本机/云端但被跳过；Windows 端 .assets/thumbs 预览缩略图缓存不下载。\n" +
                                 "覆盖云端会按本机资料库重建云端文档与清单；覆盖本地会以云端内容替换本机资料库文档（本机独有文档与附件保留，不再自动生成整库备份）。",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.tertiaryText,
