@@ -83,6 +83,7 @@ data class CalendarEventEntity(
     val color: String = "blue",
     val completed: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
+    val details: String = "",
 )
 
 @Entity(tableName = "templates")

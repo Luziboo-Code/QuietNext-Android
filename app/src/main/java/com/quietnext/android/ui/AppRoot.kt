@@ -31,6 +31,7 @@ object AppRoutes {
     const val SEARCH = "search"
     const val DAILY = "daily"
     const val CALENDAR = "calendar"
+    const val REVIEW = "review"
     const val TRASH = "trash"
     const val TEMPLATES = "templates"
     const val SETTINGS = "settings"
@@ -133,6 +134,12 @@ fun QuietNextRoot(
                         container = container,
                         onBack = { navController.popBackStack() },
                         onOpenDocument = { id -> navController.navigate(AppRoutes.document(id)) },
+                    )
+                }
+                composable(AppRoutes.REVIEW) {
+                    ReviewScreen(
+                        container = container,
+                        onBack = { navController.popBackStack() },
                     )
                 }
                 composable(AppRoutes.TRASH) {

@@ -3,6 +3,7 @@ package com.quietnext.android.ui
 import com.quietnext.android.R
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -53,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +62,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,7 +77,11 @@ import com.quietnext.android.core.QIconButton
 import com.quietnext.android.core.QTextButton
 import com.quietnext.android.core.useQuietColors
 import com.quietnext.android.data.CalendarEventEntity
+import com.quietnext.android.data.CalendarTransfer
+import com.quietnext.android.data.windowsCalendarToEntity
 import kotlinx.coroutines.launch
+import java.time.DayOfWeek
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -84,6 +91,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+
+private enum class CalendarViewMode { MONTH, WEEK, DAY }
 
 @Composable
 fun CalendarScreen(
@@ -98,10 +107,15 @@ fun CalendarScreen(
     val snackbar = remember { SnackbarHostState() }
     var monthAnchor by remember { mutableStateOf(LocalDate.now().withDayOfMonth(1)) }
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
+    var viewMode by rememberSaveable { mutableStateOf(CalendarViewMode.MONTH) }
+    var filter by rememberSaveable { mutableStateOf("all") }
     var showNewEditor by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<CalendarEventEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<CalendarEventEntity?>(null) }
     var pendingPermissionEvent by remember { mutableStateOf<CalendarEventEntity?>(null) }
+    var showMenu by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
+    var showBatchDelete by remember { mutableStateOf(false) }
 
     fun showMessage(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -136,9 +150,52 @@ fun CalendarScreen(
         }
     }
 
-    val eventsByDate = remember(events) {
-        events.groupBy { event ->
-            Instant.ofEpochMilli(event.startAt).atZone(ZoneId.systemDefault()).toLocalDate()
+    val visibleEvents = remember(events, filter) {
+        events.filter { event ->
+            when (filter) {
+                "open" -> !event.completed
+                "done" -> event.completed
+                else -> true
+            }
+        }
+    }
+    val eventsByDate = remember(visibleEvents) {
+        val zone = ZoneId.systemDefault()
+        val result = HashMap<LocalDate, MutableList<CalendarEventEntity>>()
+        for (event in visibleEvents) {
+            val startDate = Instant.ofEpochMilli(event.startAt).atZone(zone).toLocalDate()
+            val endDate = event.endAt?.takeIf { it > event.startAt }
+                ?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDate() }
+                ?.takeIf { it >= startDate }
+                ?: startDate
+            var day = startDate
+            var guard = 0
+            while (!day.isAfter(endDate) && guard < 370) {
+                result.getOrPut(day) { mutableListOf() }.add(event)
+                day = day.plusDays(1)
+                guard++
+            }
+        }
+        result
+    }
+
+    fun moveSelection(deltaMonths: Long = 0, deltaDays: Long = 0) {
+        when (viewMode) {
+            CalendarViewMode.MONTH -> {
+                val next = monthAnchor.plusMonths(deltaMonths)
+                monthAnchor = next
+                selectedDate = if (YearMonth.from(next) == YearMonth.from(LocalDate.now())) LocalDate.now() else next
+            }
+            CalendarViewMode.WEEK -> {
+                val next = selectedDate.plusDays(deltaDays * 7)
+                selectedDate = next
+                monthAnchor = next.withDayOfMonth(1)
+            }
+            CalendarViewMode.DAY -> {
+                val next = selectedDate.plusDays(deltaDays)
+                selectedDate = next
+                monthAnchor = next.withDayOfMonth(1)
+            }
         }
     }
 
@@ -158,8 +215,63 @@ fun CalendarScreen(
                             selectedDate = today
                         },
                     )
+                    Box {
+                        QIconButton(
+                            icon = R.drawable.ic_qn_ellipsis,
+                            contentDescription = "日历操作",
+                            onClick = { showMenu = true },
+                        )
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("导入日程") },
+                                onClick = {
+                                    showMenu = false
+                                    showImport = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导出 CSV") },
+                                onClick = {
+                                    showMenu = false
+                                    val csv = CalendarTransfer.exportCsv(events)
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/csv"
+                                        putExtra(Intent.EXTRA_SUBJECT, "QuietNext 日历")
+                                        putExtra(Intent.EXTRA_TEXT, csv)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(send, "导出日历 CSV"))
+                                    }.onSuccess { showMessage("已生成 CSV，选择应用导出") }
+                                        .onFailure { showMessage("导出失败：${it.message ?: "未知错误"}") }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("批量删除") },
+                                onClick = {
+                                    showMenu = false
+                                    showBatchDelete = true
+                                },
+                            )
+                        }
+                    }
                 },
             )
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ChoiceChip("月", viewMode == CalendarViewMode.MONTH) {
+                    viewMode = CalendarViewMode.MONTH
+                    monthAnchor = selectedDate.withDayOfMonth(1)
+                }
+                ChoiceChip("周", viewMode == CalendarViewMode.WEEK) { viewMode = CalendarViewMode.WEEK }
+                ChoiceChip("日", viewMode == CalendarViewMode.DAY) { viewMode = CalendarViewMode.DAY }
+                Spacer(Modifier.width(4.dp))
+                ChoiceChip("全部", filter == "all") { filter = "all" }
+                ChoiceChip("未完成", filter == "open") { filter = "open" }
+                ChoiceChip("已完成", filter == "done") { filter = "done" }
+            }
             BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
                 val wide = maxWidth >= 720.dp
                 val monthContent: @Composable () -> Unit = {
@@ -168,16 +280,8 @@ fun CalendarScreen(
                         selectedDate = selectedDate,
                         today = LocalDate.now(),
                         eventsByDate = eventsByDate,
-                        onPreviousMonth = {
-                            val next = monthAnchor.minusMonths(1)
-                            monthAnchor = next
-                            selectedDate = if (YearMonth.from(next) == YearMonth.from(LocalDate.now())) LocalDate.now() else next
-                        },
-                        onNextMonth = {
-                            val next = monthAnchor.plusMonths(1)
-                            monthAnchor = next
-                            selectedDate = if (YearMonth.from(next) == YearMonth.from(LocalDate.now())) LocalDate.now() else next
-                        },
+                        onPreviousMonth = { moveSelection(deltaMonths = -1) },
+                        onNextMonth = { moveSelection(deltaMonths = 1) },
                         onSelectDate = { selectedDate = it },
                     )
                 }
@@ -187,18 +291,25 @@ fun CalendarScreen(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = selectedDate.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.SIMPLIFIED_CHINESE)),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = colors.text,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text(
-                                    text = "共 ${eventsByDate[selectedDate].orEmpty().size} 项活动",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.secondaryText,
-                                )
+                            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                Column {
+                                    Text(
+                                        text = selectedDate.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.SIMPLIFIED_CHINESE)),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = colors.text,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = "共 ${eventsByDate[selectedDate].orEmpty().size} 项活动",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.secondaryText,
+                                    )
+                                }
+                                if (viewMode == CalendarViewMode.DAY) {
+                                    Spacer(Modifier.width(6.dp))
+                                    QIconButton(R.drawable.ic_qn_chevron_left, "前一天", { moveSelection(deltaDays = -1) })
+                                    QIconButton(R.drawable.ic_qn_chevron_right, "后一天", { moveSelection(deltaDays = 1) })
+                                }
                             }
                             QTextButton(
                                 text = "新建活动",
@@ -247,7 +358,18 @@ fun CalendarScreen(
                         }
                     }
                 }
-                if (wide) {
+                val weekContent: @Composable () -> Unit = {
+                    WeekCalendarCard(
+                        selectedDate = selectedDate,
+                        today = LocalDate.now(),
+                        eventsByDate = eventsByDate,
+                        onPreviousWeek = { moveSelection(deltaDays = -1) },
+                        onNextWeek = { moveSelection(deltaDays = 1) },
+                        onSelectDay = { selectedDate = it },
+                        onEditEvent = { editTarget = it },
+                    )
+                }
+                if (wide && viewMode == CalendarViewMode.MONTH) {
                     Row(
                         modifier = Modifier.fillMaxSize().navigationBarsPadding(),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -260,8 +382,14 @@ fun CalendarScreen(
                         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding(),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        monthContent()
-                        agendaContent()
+                        when (viewMode) {
+                            CalendarViewMode.MONTH -> {
+                                monthContent()
+                                agendaContent()
+                            }
+                            CalendarViewMode.WEEK -> weekContent()
+                            CalendarViewMode.DAY -> agendaContent()
+                        }
                         Spacer(Modifier.height(12.dp))
                     }
                 }
@@ -297,6 +425,44 @@ fun CalendarScreen(
         )
     }
 
+    if (showImport) {
+        ImportEventsDialog(
+            year = selectedDate.year,
+            onImport = { items ->
+                scope.launch {
+                    val existing = runCatching { container.repository.getAllEvents().associateBy { it.id } }.getOrDefault(emptyMap())
+                    var added = 0
+                    var updated = 0
+                    for (item in items) {
+                        val entity = windowsCalendarToEntity(item, existing[item.id])
+                        val existed = existing.containsKey(item.id)
+                        runCatching {
+                            container.repository.saveEvent(entity)
+                            if (existed) updated++ else added++
+                        }.onFailure { showMessage("导入失败：${it.message ?: "未知错误"}") }
+                    }
+                    showMessage("已导入 $added 条，更新 $updated 条")
+                    showImport = false
+                }
+            },
+            onDismiss = { showImport = false },
+        )
+    }
+
+    if (showBatchDelete) {
+        BatchDeleteDialog(
+            events = events,
+            onDelete = { ids ->
+                scope.launch {
+                    ids.forEach { id -> runCatching { container.repository.deleteEvent(id) } }
+                    showMessage("已删除 ${ids.size} 条活动")
+                    showBatchDelete = false
+                }
+            },
+            onDismiss = { showBatchDelete = false },
+        )
+    }
+
     deleteTarget?.let { event ->
         ConfirmDialog(
             title = "删除活动",
@@ -326,9 +492,9 @@ private fun MonthCalendarCard(
     onSelectDate: (LocalDate) -> Unit,
 ) {
     val colors = useQuietColors()
-    val weekdayLabels = listOf("一", "二", "三", "四", "五", "六", "日")
+    val weekdayLabels = listOf("日", "一", "二", "三", "四", "五", "六")
     val daysInMonth = monthAnchor.lengthOfMonth()
-    val offset = monthAnchor.dayOfWeek.value - 1
+    val offset = monthAnchor.dayOfWeek.value % 7
     val cellCount = ((offset + daysInMonth + 6) / 7) * 7
     QCard(modifier = Modifier.fillMaxWidth(), padding = 14.dp) {
         Column {
@@ -351,7 +517,7 @@ private fun MonthCalendarCard(
                         text = label,
                         style = MaterialTheme.typography.labelMedium,
                         color = if (label == "六" || label == "日") colors.tertiaryText else colors.secondaryText,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        textAlign = TextAlign.Center,
                         modifier = Modifier.weight(1f).padding(vertical = 6.dp),
                     )
                 }
@@ -370,7 +536,7 @@ private fun MonthCalendarCard(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(52.dp)
+                                    .height(58.dp)
                                     .padding(2.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(
@@ -409,11 +575,108 @@ private fun MonthCalendarCard(
                                 }
                             }
                         } else {
-                            Spacer(Modifier.weight(1f).height(52.dp))
+                            Spacer(Modifier.weight(1f).height(58.dp))
                         }
                     }
                 }
                 cell += 7
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeekCalendarCard(
+    selectedDate: LocalDate,
+    today: LocalDate,
+    eventsByDate: Map<LocalDate, List<CalendarEventEntity>>,
+    onPreviousWeek: () -> Unit,
+    onNextWeek: () -> Unit,
+    onSelectDay: (LocalDate) -> Unit,
+    onEditEvent: (CalendarEventEntity) -> Unit,
+) {
+    val colors = useQuietColors()
+    val offset = selectedDate.dayOfWeek.value % 7
+    val start = selectedDate.minusDays(offset.toLong())
+    val days = (0L..6L).map { start.plusDays(it) }
+    QCard(modifier = Modifier.fillMaxWidth(), padding = 14.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "${days.first().format(DateTimeFormatter.ofPattern("M月d日"))} – ${days.last().format(DateTimeFormatter.ofPattern("M月d日"))}",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.text,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                QIconButton(R.drawable.ic_qn_chevron_left, "上一周", onPreviousWeek)
+                QIconButton(R.drawable.ic_qn_chevron_right, "下一周", onNextWeek)
+            }
+            days.forEach { day ->
+                val isSelected = day == selectedDate
+                val isToday = day == today
+                val dayEvents = eventsByDate[day].orEmpty().sortedBy { it.startAt }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isSelected) colors.primarySoft else Color.Transparent)
+                        .clickable { onSelectDay(day) }
+                        .padding(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = day.format(DateTimeFormatter.ofPattern("E M月d日", Locale.SIMPLIFIED_CHINESE)),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = when {
+                                isToday -> colors.primary
+                                isSelected -> colors.text
+                                else -> colors.secondaryText
+                            },
+                            fontWeight = if (isToday || isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "${dayEvents.size} 项",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.tertiaryText,
+                        )
+                    }
+                    dayEvents.forEach { event ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.card)
+                                .clickable { onEditEvent(event) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(eventColor(event.color, colors)),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = event.title.ifBlank { "未命名活动" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (event.completed) colors.secondaryText else colors.text,
+                                textDecoration = if (event.completed) TextDecoration.LineThrough else null,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (event.allDay) "全天" else formatEventTime(event.startAt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.secondaryText,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -467,7 +730,7 @@ private fun CalendarEventCard(
         Column(modifier = Modifier.weight(1f).padding(top = 2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = if (event.allDay) "全天" else formatEventTime(event.startAt),
+                    text = if (event.allDay) "全天" else formatEventRange(event),
                     style = MaterialTheme.typography.labelLarge,
                     color = accent,
                     fontWeight = FontWeight.SemiBold,
@@ -487,6 +750,16 @@ private fun CalendarEventCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (event.details.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = event.details,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.text,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (event.note.isNotBlank()) {
                 Spacer(Modifier.height(3.dp))
                 Text(
@@ -545,8 +818,13 @@ private fun CalendarEventCard(
     }
 }
 
-private fun formatEventTime(millis: Long): String {
-    return java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(millis))
+private fun formatEventTime(millis: Long): String =
+    java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(millis))
+
+private fun formatEventRange(event: CalendarEventEntity): String {
+    val start = formatEventTime(event.startAt)
+    val end = event.endAt?.takeIf { it > event.startAt }?.let { formatEventTime(it) }
+    return if (end != null && end != start) "$start–$end" else start
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -562,26 +840,37 @@ fun EventEditorDialog(
     val initialDate = remember(initial) {
         initial?.let { Instant.ofEpochMilli(it.startAt).atZone(zone).toLocalDate() } ?: defaultDate
     }
-    val initialTime = remember(initial) {
+    val initialStart = remember(initial) {
         initial?.let { Instant.ofEpochMilli(it.startAt).atZone(zone).toLocalTime() } ?: LocalTime.of(9, 0)
     }
+    val initialEnd = remember(initial) {
+        initial?.endAt?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalTime() }
+            ?: initialStart.plusHours(1).let { if (it.hour == 0 && it.minute == 0) LocalTime.of(23, 59) else it }
+    }
     var title by remember { mutableStateOf(initial?.title.orEmpty()) }
+    var details by remember { mutableStateOf(initial?.details.orEmpty()) }
     var note by remember { mutableStateOf(initial?.note.orEmpty()) }
     var date by remember { mutableStateOf(initialDate) }
-    var hour by remember { mutableStateOf(initialTime.hour) }
-    var minute by remember { mutableStateOf(initialTime.minute) }
+    var startHour by remember { mutableStateOf(initialStart.hour) }
+    var startMinute by remember { mutableStateOf(initialStart.minute) }
+    var endHour by remember { mutableStateOf(initialEnd.hour) }
+    var endMinute by remember { mutableStateOf(initialEnd.minute) }
     var allDay by remember { mutableStateOf(initial?.allDay ?: false) }
     var color by remember { mutableStateOf(initial?.color ?: "blue") }
-    val initialOffset = remember(initial) {
+    var completed by remember { mutableStateOf(initial?.completed ?: false) }
+    val initialReminderOffset = remember(initial) {
         initial?.let { event ->
             event.reminderAt?.let { reminder ->
-                ((reminder - event.startAt) / 60_000L).toInt()
+                val base = event.startAt + if (event.allDay) 9 * 3_600_000L else 0L
+                ((reminder - base) / 60_000L).toInt()
             }
         }
     }
-    var reminderOffset by remember { mutableStateOf<Int?>(initialOffset) }
+    var reminderOffset by remember { mutableStateOf<Int?>(initialReminderOffset) }
+    var error by remember { mutableStateOf<String?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
-    var showTimePicker by remember { mutableStateOf(false) }
+    var showStartPicker by remember { mutableStateOf(false) }
+    var showEndPicker by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -610,58 +899,82 @@ fun EventEditorDialog(
                     )
                     OutlinedTextField(
                         value = title,
-                        onValueChange = { title = it },
+                        onValueChange = { title = it; error = null },
                         label = { Text("标题") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     )
                     OutlinedTextField(
+                        value = details,
+                        onValueChange = { details = it },
+                        label = { Text("活动内容（可选）") },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 140.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
                         label = { Text("备注（可选）") },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 88.dp, max = 160.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 140.dp),
                         shape = RoundedCornerShape(12.dp),
                     )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, colors.divider, RoundedCornerShape(12.dp))
+                            .clickable { showDatePicker = true }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Column {
+                            Text("日期", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText)
+                            Text(
+                                date.format(DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.SIMPLIFIED_CHINESE)),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.text,
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 52.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, colors.divider, RoundedCornerShape(12.dp))
-                                .clickable { showDatePicker = true }
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Column {
-                                Text("日期", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText)
-                                Text(
-                                    date.format(DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.SIMPLIFIED_CHINESE)),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = colors.text,
-                                )
-                            }
-                        }
                         if (!allDay) {
                             Box(
                                 modifier = Modifier
-                                    .width(124.dp)
+                                    .weight(1f)
                                     .heightIn(min = 52.dp)
                                     .clip(RoundedCornerShape(12.dp))
                                     .border(1.dp, colors.divider, RoundedCornerShape(12.dp))
-                                    .clickable { showTimePicker = true }
+                                    .clickable { showStartPicker = true }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.CenterStart,
                             ) {
                                 Column {
-                                    Text("时间", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText)
+                                    Text("开始", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText)
                                     Text(
-                                        String.format(Locale.getDefault(), "%02d:%02d", hour, minute),
+                                        String.format(Locale.getDefault(), "%02d:%02d", startHour, startMinute),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.text,
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(1.dp, colors.divider, RoundedCornerShape(12.dp))
+                                    .clickable { showEndPicker = true }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Column {
+                                    Text("结束", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText)
+                                    Text(
+                                        String.format(Locale.getDefault(), "%02d:%02d", endHour, endMinute),
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = colors.text,
                                     )
@@ -687,7 +1000,7 @@ fun EventEditorDialog(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        listOf("blue", "green", "orange", "red", "purple", "teal", "indigo", "yellow", "pink").forEach { name ->
+                        listOf("blue", "green", "purple", "orange", "red", "pink", "teal", "indigo", "yellow").forEach { name ->
                             ColorSwatch(
                                 color = eventColor(name, colors),
                                 selected = color == name,
@@ -699,13 +1012,14 @@ fun EventEditorDialog(
                     Text("提醒", style = MaterialTheme.typography.labelLarge, color = colors.secondaryText)
                     val reminderOptions: List<Pair<Int?, String>> = buildList {
                         add(null to "不提醒")
-                        add(0 to "开始时")
-                        add(-10 to "提前 10 分钟")
-                        add(-30 to "提前 30 分钟")
+                        add(0 to "准时")
+                        add(-5 to "提前 5 分钟")
+                        add(-15 to "提前 15 分钟")
                         add(-60 to "提前 1 小时")
-                        if (initialOffset != null && initialOffset !in listOf(0, -10, -30, -60)) {
-                            if (initialOffset > 0) add(initialOffset to "延后 ${initialOffset} 分钟")
-                            else add(initialOffset to "提前 ${-initialOffset} 分钟")
+                        add(-1440 to "提前 1 天")
+                        if (initialReminderOffset != null && initialReminderOffset !in listOf(0, -5, -15, -60, -1440)) {
+                            if (initialReminderOffset >= 0) add(initialReminderOffset to "延后 ${initialReminderOffset} 分钟")
+                            else add(initialReminderOffset to "提前 ${-initialReminderOffset} 分钟")
                         }
                     }
                     Row(
@@ -725,6 +1039,21 @@ fun EventEditorDialog(
                         )
                     }
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { completed = !completed },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = completed, onCheckedChange = { completed = it }, modifier = Modifier.size(40.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("已完成", style = MaterialTheme.typography.bodyMedium, color = colors.text)
+                    }
+                    error?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = colors.danger)
+                    }
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -736,21 +1065,34 @@ fun EventEditorDialog(
                         QTextButton(
                             text = "保存",
                             onClick = {
-                                val time = if (allDay) LocalTime.MIDNIGHT else LocalTime.of(hour, minute)
-                                val startAt = date.atTime(time).atZone(zone).toInstant().toEpochMilli()
-                                val reminderAt = reminderOffset?.let { startAt + it * 60_000L }
+                                if (title.isBlank()) {
+                                    error = "标题不能为空"
+                                    return@QTextButton
+                                }
+                                val startTime = if (allDay) LocalTime.MIDNIGHT else LocalTime.of(startHour, startMinute)
+                                val endTime = if (allDay) LocalTime.of(23, 59) else LocalTime.of(endHour, endMinute)
+                                val startAt = date.atTime(startTime).atZone(zone).toInstant().toEpochMilli()
+                                val endAt = date.atTime(endTime).atZone(zone).toInstant().toEpochMilli()
+                                if (!allDay && endAt <= startAt) {
+                                    error = "结束时间要晚于开始时间"
+                                    return@QTextButton
+                                }
+                                val base = startAt + if (allDay) 9 * 3_600_000L else 0L
+                                val reminderAt = reminderOffset?.let { base + it * 60_000L }
+                                error = null
                                 onSave(
                                     CalendarEventEntity(
                                         id = initial?.id ?: UUID.randomUUID().toString(),
-                                        title = title.trim().ifBlank { "未命名活动" },
+                                        title = title.trim(),
                                         note = note.trim(),
+                                        details = details.trim(),
                                         startAt = startAt,
-                                        endAt = initial?.endAt,
+                                        endAt = endAt,
                                         allDay = allDay,
                                         reminderAt = reminderAt,
                                         documentId = initial?.documentId,
                                         color = color,
-                                        completed = initial?.completed ?: false,
+                                        completed = completed,
                                         createdAt = initial?.createdAt ?: System.currentTimeMillis(),
                                     ),
                                 )
@@ -787,11 +1129,11 @@ fun EventEditorDialog(
         }
     }
 
-    if (showTimePicker) {
-        val state = rememberTimePickerState(initialHour = hour, initialMinute = minute, is24Hour = true)
+    if (showStartPicker) {
+        val state = rememberTimePickerState(initialHour = startHour, initialMinute = startMinute, is24Hour = true)
         AlertDialog(
-            onDismissRequest = { showTimePicker = false },
-            title = { Text("选择时间", fontWeight = FontWeight.SemiBold) },
+            onDismissRequest = { showStartPicker = false },
+            title = { Text("开始时间", fontWeight = FontWeight.SemiBold) },
             text = {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     TimeInput(state = state)
@@ -799,14 +1141,164 @@ fun EventEditorDialog(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    hour = state.hour
-                    minute = state.minute
-                    showTimePicker = false
+                    startHour = state.hour
+                    startMinute = state.minute
+                    showStartPicker = false
                 }) { Text("确定", color = colors.primary) }
             },
             dismissButton = {
-                TextButton(onClick = { showTimePicker = false }) { Text("取消", color = colors.secondaryText) }
+                TextButton(onClick = { showStartPicker = false }) { Text("取消", color = colors.secondaryText) }
             },
         )
+    }
+
+    if (showEndPicker) {
+        val state = rememberTimePickerState(initialHour = endHour, initialMinute = endMinute, is24Hour = true)
+        AlertDialog(
+            onDismissRequest = { showEndPicker = false },
+            title = { Text("结束时间", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    TimeInput(state = state)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    endHour = state.hour
+                    endMinute = state.minute
+                    showEndPicker = false
+                }) { Text("确定", color = colors.primary) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEndPicker = false }) { Text("取消", color = colors.secondaryText) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ImportEventsDialog(
+    year: Int,
+    onImport: (List<com.quietnext.android.data.WinCalendarEvent>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = useQuietColors()
+    var text by remember { mutableStateOf(CalendarTransfer.help()) }
+    val parsed = remember(text, year) { CalendarTransfer.parse(text, year) }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(modifier = Modifier.fillMaxSize().imePadding().padding(16.dp), contentAlignment = Alignment.Center) {
+            Surface(modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = colors.card) {
+                Column(modifier = Modifier.padding(18.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("导入日程", style = MaterialTheme.typography.titleLarge, color = colors.text, fontWeight = FontWeight.Bold)
+                    Text(
+                        "粘贴每行一条的日期标题、CSV 模板，或助手返回的 {\"events\":[...]} JSON。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.secondaryText,
+                    )
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 300.dp),
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    val preview = parsed.first.take(4)
+                    if (preview.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            preview.forEach { event ->
+                                Text(
+                                    "${Instant.ofEpochSecond(event.start).atZone(ZoneId.systemDefault()).toLocalDate()} · ${event.title}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (parsed.first.size > 4) {
+                                Text("还有 ${parsed.first.size - 4} 条", style = MaterialTheme.typography.bodySmall, color = colors.tertiaryText)
+                            }
+                        }
+                    } else {
+                        Text("没有可导入的条目：每行至少要有日期和标题。", style = MaterialTheme.typography.bodySmall, color = colors.danger)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        QTextButton("取消", onClick = onDismiss, modifier = Modifier.weight(1f))
+                        QTextButton(
+                            text = if (parsed.second > 0) "导入 ${parsed.first.size} 条（跳过 ${parsed.second}）" else "导入 ${parsed.first.size} 条",
+                            onClick = { onImport(parsed.first) },
+                            enabled = parsed.first.isNotEmpty(),
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchDeleteDialog(
+    events: List<CalendarEventEntity>,
+    onDelete: (List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = useQuietColors()
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    val ordered = remember(events) { events.sortedBy { it.startAt } }
+    var armed by remember { mutableStateOf(false) }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+            Surface(modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = colors.card) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("批量删除", style = MaterialTheme.typography.titleLarge, color = colors.text, fontWeight = FontWeight.Bold)
+                    if (ordered.isEmpty()) {
+                        Text("暂无活动", style = MaterialTheme.typography.bodyMedium, color = colors.secondaryText)
+                    } else {
+                        Column(modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                            ordered.forEach { event ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                                        .clickable {
+                                            armed = false
+                                            selected = if (event.id in selected) selected - event.id else selected + event.id
+                                        },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(
+                                        checked = event.id in selected,
+                                        onCheckedChange = { checked ->
+                                            armed = false
+                                            selected = if (checked) selected + event.id else selected - event.id
+                                        },
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(event.title.ifBlank { "未命名活动" }, style = MaterialTheme.typography.bodyMedium, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            Instant.ofEpochMilli(event.startAt).atZone(ZoneId.systemDefault()).toLocalDate().toString(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.secondaryText,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        QTextButton("取消", onClick = onDismiss, modifier = Modifier.weight(1f))
+                        QTextButton(
+                            text = if (armed) "确认删除 ${selected.size} 条" else "删除选中（${selected.size}）",
+                            onClick = {
+                                if (!armed) armed = true else onDelete(selected.toList())
+                            },
+                            enabled = selected.isNotEmpty(),
+                            danger = true,
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
     }
 }

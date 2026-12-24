@@ -296,7 +296,7 @@ fun MarkdownEditorScreen(
 
     var fieldValue by remember(doc.id) { mutableStateOf(TextFieldValue(vm.content)) }
     var pendingFocus by remember { mutableStateOf(false) }
-    var reading by rememberSaveable(doc.id) { mutableStateOf(false) }
+    var reading by rememberSaveable(doc.id) { mutableStateOf(true) }
     var leaving by remember { mutableStateOf(false) }
 
     var showMoreSheet by remember { mutableStateOf(false) }

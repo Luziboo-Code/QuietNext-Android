@@ -34,6 +34,11 @@ data class AppSettings(
     val welcomeSeen: Boolean = false,
     val lastExportAt: Long = 0L,
     val initialSeedDone: Boolean = false,
+    val reviewNewPerDay: Int = 20,
+    val reviewMaxPerDay: Int = 200,
+    val reviewRetention: Int = 90,
+    val reviewRandom: Boolean = false,
+    val reviewExamSize: Int = 10,
 ) {
     companion object {
         val DEFAULT_QUOTES = listOf(
@@ -86,6 +91,11 @@ class SettingsStore(private val context: Context) {
             welcomeSeen = prefs.getBoolean("welcomeSeen", defaults.welcomeSeen),
             lastExportAt = prefs.getLong("lastExportAt", defaults.lastExportAt),
             initialSeedDone = prefs.getBoolean("initialSeedDone", defaults.initialSeedDone),
+            reviewNewPerDay = prefs.getInt("reviewNewPerDay", defaults.reviewNewPerDay),
+            reviewMaxPerDay = prefs.getInt("reviewMaxPerDay", defaults.reviewMaxPerDay),
+            reviewRetention = prefs.getInt("reviewRetention", defaults.reviewRetention),
+            reviewRandom = prefs.getBoolean("reviewRandom", defaults.reviewRandom),
+            reviewExamSize = prefs.getInt("reviewExamSize", defaults.reviewExamSize),
         )
     }
 
@@ -118,6 +128,11 @@ class SettingsStore(private val context: Context) {
             .putBoolean("welcomeSeen", value.welcomeSeen)
             .putLong("lastExportAt", value.lastExportAt)
             .putBoolean("initialSeedDone", value.initialSeedDone)
+            .putInt("reviewNewPerDay", value.reviewNewPerDay)
+            .putInt("reviewMaxPerDay", value.reviewMaxPerDay)
+            .putInt("reviewRetention", value.reviewRetention)
+            .putBoolean("reviewRandom", value.reviewRandom)
+            .putInt("reviewExamSize", value.reviewExamSize)
             .apply()
     }
 

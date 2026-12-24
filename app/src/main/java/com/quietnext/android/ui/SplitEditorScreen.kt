@@ -96,8 +96,8 @@ fun SplitEditorScreen(
     val focusSecond = remember { FocusRequester() }
     var fieldFirst by remember(firstDoc.id) { mutableStateOf(TextFieldValue(firstVm.content)) }
     var fieldSecond by remember(secondDoc.id) { mutableStateOf(TextFieldValue(secondVm.content)) }
-    var readingFirst by rememberSaveable(firstDoc.id) { mutableStateOf(false) }
-    var readingSecond by rememberSaveable(secondDoc.id) { mutableStateOf(false) }
+    var readingFirst by rememberSaveable(firstDoc.id) { mutableStateOf(true) }
+    var readingSecond by rememberSaveable(secondDoc.id) { mutableStateOf(true) }
     var activeIndex by rememberSaveable { mutableStateOf(0) }
     var pendingFocusFirst by remember { mutableStateOf(false) }
     var pendingFocusSecond by remember { mutableStateOf(false) }

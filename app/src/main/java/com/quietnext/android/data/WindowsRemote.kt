@@ -3,7 +3,10 @@ package com.quietnext.android.data
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
+import javax.net.ssl.SSLSocketFactory
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -67,9 +70,8 @@ class WindowsWebDavStore(
         return "Basic $token"
     }
 
-    private fun open(method: String, path: String): HttpURLConnection {
-        val target = "$base/${encodeRelativePath(path)}"
-        val connection = URL(target).openConnection() as HttpURLConnection
+    private fun open(method: String, path: String, targetUrl: String = "$base/${encodeRelativePath(path)}"): HttpURLConnection {
+        val connection = URL(targetUrl).openConnection() as HttpURLConnection
         connection.requestMethod = method
         connection.connectTimeout = 20_000
         connection.readTimeout = 180_000
@@ -79,6 +81,43 @@ class WindowsWebDavStore(
         return connection
     }
 
+    private fun mkcol(path: String) {
+        val target = URL("$base/${encodeRelativePath(path)}")
+        val port = if (target.port > 0) target.port else target.defaultPort
+        val factory = if (target.protocol.equals("https", ignoreCase = true)) {
+            SSLSocketFactory.getDefault() as SSLSocketFactory
+        } else {
+            null
+        }
+        val socket: Socket = factory?.createSocket() ?: Socket()
+        try {
+            socket.connect(InetSocketAddress(target.host, port), 20_000)
+            socket.soTimeout = 30_000
+            val hostHeader = if (target.port > 0 && target.port != target.defaultPort) {
+                "${target.host}:${target.port}"
+            } else {
+                target.host
+            }
+            val request = buildString {
+                append("MKCOL ").append(target.file).append(" HTTP/1.1\r\n")
+                append("Host: ").append(hostHeader).append("\r\n")
+                authHeader()?.let { append("Authorization: ").append(it).append("\r\n") }
+                append("Content-Length: 0\r\nConnection: close\r\n\r\n")
+            }
+            socket.getOutputStream().apply {
+                write(request.toByteArray(Charsets.UTF_8))
+                flush()
+            }
+            val statusLine = socket.getInputStream().bufferedReader(Charsets.UTF_8).readLine().orEmpty()
+            val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+            if (code !in 200..299 && code != 405 && code != 409 && code != 301 && code != 302) {
+                throw RemoteStorageException("WebDAV 创建目录失败（HTTP $code）")
+            }
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
     @Synchronized
     private fun ensureParent(path: String) {
         val parts = path.trim().trimStart('/').split('/').dropLast(1).filter { it.isNotBlank() }
@@ -86,20 +125,7 @@ class WindowsWebDavStore(
         for (part in parts) {
             current = if (current.isEmpty()) part else "$current/$part"
             if (!madeDirs.add(current)) continue
-            retryIo {
-                val connection = open("MKCOL", current)
-                try {
-                    val code = connection.responseCode
-                    if (code !in 200..299 && code != 405 && code != 409 && code != 301 && code != 302) {
-                        val detail = readErrorSnippet(connection)
-                        throw RemoteStorageException("WebDAV 创建目录失败（HTTP $code）：$detail")
-                    }
-                    runCatching { connection.inputStream?.use { it.readBytes() } }
-                } catch (e: IOException) {
-                    connection.disconnect()
-                    throw e
-                }
-            }
+            retryIo { mkcol(current) }
         }
     }
 

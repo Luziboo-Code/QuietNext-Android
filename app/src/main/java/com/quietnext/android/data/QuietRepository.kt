@@ -850,6 +850,47 @@ class QuietRepository(
         if (completed) ReminderScheduler.cancel(context, id) else ReminderScheduler.schedule(context, updated)
     }
 
+    suspend fun getAllEvents(): List<CalendarEventEntity> = withContext(Dispatchers.IO) {
+        eventDao.getAll()
+    }
+
+    suspend fun replaceAllEvents(events: List<CalendarEventEntity>) = withContext(Dispatchers.IO) {
+        val old = eventDao.getAll()
+        database.withTransaction {
+            eventDao.clear()
+            if (events.isNotEmpty()) eventDao.upsertAll(events)
+        }
+        old.forEach { ReminderScheduler.cancel(context, it.id) }
+        events.forEach { event ->
+            if (event.reminderAt != null && !event.completed) ReminderScheduler.schedule(context, event)
+        }
+    }
+
+    fun quietFile(name: String): File {
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) {
+            throw IllegalArgumentException("非法内部文件名：$name")
+        }
+        val dir = File(paths.root, ".quiet")
+        dir.mkdirs()
+        return File(dir, name)
+    }
+
+    fun readQuietFile(name: String): ByteArray? {
+        val file = quietFile(name)
+        return if (file.isFile) file.readBytes() else null
+    }
+
+    fun writeQuietFile(name: String, bytes: ByteArray) {
+        val target = quietFile(name)
+        val tmp = File(target.parentFile, ".${target.name}.qsync.tmp")
+        tmp.writeBytes(bytes)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Encryption
     // ---------------------------------------------------------------------

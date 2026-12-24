@@ -223,7 +223,7 @@ object BackupCodec {
     )
 
     private fun eventToJson(e: CalendarEventEntity) = JSONObject().apply {
-        put("id", e.id); put("title", e.title); put("note", e.note)
+        put("id", e.id); put("title", e.title); put("note", e.note); put("details", e.details)
         put("startAt", e.startAt); putNullable("endAt", e.endAt)
         put("allDay", e.allDay); putNullable("reminderAt", e.reminderAt)
         putNullable("documentId", e.documentId); put("color", e.color)
@@ -236,6 +236,7 @@ object BackupCodec {
         allDay = o.optBoolean("allDay", false), reminderAt = o.nullableLong("reminderAt"),
         documentId = o.nullableString("documentId"), color = o.optString("color", "blue"),
         completed = o.optBoolean("completed", false), createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+        details = o.optString("details", ""),
     )
 
     private fun templateToJson(t: TemplateEntity) = JSONObject().apply {

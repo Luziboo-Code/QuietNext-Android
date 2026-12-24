@@ -970,6 +970,14 @@ private fun HomeSidebar(
             },
         )
         SidebarNavRow(
+            icon = R.drawable.ic_qn_review,
+            label = "复习",
+            onClick = {
+                onCloseDrawer()
+                onNavigate("review")
+            },
+        )
+        SidebarNavRow(
             icon = R.drawable.ic_qn_shuffle,
             label = "随机打开",
             onClick = {

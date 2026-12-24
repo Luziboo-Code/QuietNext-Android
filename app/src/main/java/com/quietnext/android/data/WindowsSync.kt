@@ -108,6 +108,7 @@ private data class StoredState(
     val assetSigs: Map<String, String> = emptyMap(),
     val assetHashes: Map<String, String> = emptyMap(),
     val assetStamps: Map<String, String> = emptyMap(),
+    val quietFiles: Map<String, QuietFileState> = emptyMap(),
 )
 
 private class AssetMap(initial: Map<String, String>) {
@@ -199,12 +200,25 @@ class WindowsSyncManager(
         val uploadEnabled = action == SyncAction.UPLOAD || action == SyncAction.BIDIRECTIONAL || action == SyncAction.OVERWRITE_REMOTE
         val replaceLocal = action == SyncAction.OVERWRITE_LOCAL
         val replaceRemote = action == SyncAction.OVERWRITE_REMOTE
+        val nowSec = now / 1000
 
         if (replaceLocal) {
             downloadRemoteAssets(store, remote, onProgress)
             onProgress("写入本地资料库…")
             val result = overwriteLocal(localBundle, remote, assetMap, label, action, state, now, onProgress)
-            saveState(result.second)
+            val quietPlan = planQuietSync(
+                store,
+                JSONObject(remote.manifestFiles.toString()),
+                state,
+                settings,
+                action,
+                uploadEnabled,
+                now,
+                onProgress,
+            )
+            applyQuietPlanLocal(quietPlan)
+            saveState(result.second.copy(quietFiles = quietPlan.quietFiles))
+            settingsStore.update { it.copy(syncLastAt = now) }
             return@withContext result.first
         }
 
@@ -567,7 +581,6 @@ class WindowsSyncManager(
 
         // Prepare asset cloud paths and upload assets first.
         if (uploadEnabled) {
-            val nowSec = now / 1000
             var assetIndex = 0
             for (localName in assetUploads) {
                 val file = assetFiles[localName] ?: repository.assetFile(localName).takeIf { it.isFile } ?: continue
@@ -684,16 +697,6 @@ class WindowsSyncManager(
                     finalRemoteDocs[plan.doc.id] = FinalRemoteDoc(plan.path, remoteFp, plan.folderPath, remoteSig)
                 }
             }
-            // Write manifest.
-            if (remoteFilesChanged || remote.manifest == null) {
-                onProgress("更新云端同步清单…")
-                manifestRoot.put("version", 1)
-                manifestRoot.put("updated", nowSec)
-                manifestRoot.put("files", manifestFilesForWrite(manifestFiles))
-                val manifestBytes = (manifestRoot.toString(2) + "\n").toByteArray(Charsets.UTF_8)
-                store.put(WIN_MANIFEST, manifestBytes)
-                remoteFilesChanged = true
-            }
         }
 
         // Record remote-only docs that remain untouched on upload action for state? not local docs.
@@ -721,7 +724,27 @@ class WindowsSyncManager(
             repository.importSyncedLibrary(bundle)
         }
 
+        val quietPlan = planQuietSync(
+            store,
+            manifestFiles,
+            state,
+            settings,
+            action,
+            uploadEnabled,
+            now,
+            onProgress,
+        )
+        applyQuietPlanLocal(quietPlan)
         downloadRemoteAssets(store, remote, onProgress)
+        if (uploadEnabled && (remoteFilesChanged || quietPlan.manifestChanged || remote.manifest == null)) {
+            onProgress("更新云端同步清单…")
+            manifestRoot.put("version", 1)
+            manifestRoot.put("updated", nowSec)
+            manifestRoot.put("files", manifestFilesForWrite(manifestFiles))
+            val manifestBytes = (manifestRoot.toString(2) + "\n").toByteArray(Charsets.UTF_8)
+            store.put(WIN_MANIFEST, manifestBytes)
+            remoteFilesChanged = true
+        }
 
         // Build new sync state.
         val newDocsState = LinkedHashMap<String, StoredDocState>()
@@ -778,6 +801,7 @@ class WindowsSyncManager(
             assetSigs = newAssetSigs,
             assetHashes = newAssetHashes,
             assetStamps = newAssetStamps,
+            quietFiles = quietPlan.quietFiles,
         )
         saveState(newState)
         settingsStore.update { it.copy(syncLastAt = now) }
@@ -1221,6 +1245,371 @@ class WindowsSyncManager(
         )
     }
 
+    private data class QuietSyncPlan(
+        val quietFiles: Map<String, QuietFileState> = emptyMap(),
+        val calendarEvents: List<CalendarEventEntity>? = null,
+        val reviewBytes: ByteArray? = null,
+        val examBytes: ByteArray? = null,
+        val manifestChanged: Boolean = false,
+    )
+
+    private suspend fun applyQuietPlanLocal(plan: QuietSyncPlan) {
+        plan.calendarEvents?.let { repository.replaceAllEvents(it) }
+        plan.reviewBytes?.let { repository.writeQuietFile("review.json", it) }
+        plan.examBytes?.let { repository.writeQuietFile("exams.json", it) }
+    }
+
+    private suspend fun planQuietSync(
+        store: WindowsObjectStore,
+        manifestFiles: JSONObject,
+        state: StoredState,
+        settings: AppSettings,
+        action: SyncAction,
+        uploadEnabled: Boolean,
+        now: Long,
+        onProgress: (String) -> Unit,
+    ): QuietSyncPlan {
+        var manifestChanged = false
+        val policy = settings.syncConflict
+        val nextQuiet = LinkedHashMap<String, QuietFileState>()
+        var calendarToApply: List<CalendarEventEntity>? = null
+        var reviewBytesToWrite: ByteArray? = null
+        var examBytesToWrite: ByteArray? = null
+
+        fun remoteSig(path: String): String {
+            val obj = manifestFiles.optJSONObject(path) ?: return ""
+            val sig = assetMetadataSig(path, obj)
+            return sig.ifBlank { quietSha256(path + "|" + obj.toString()) }
+        }
+        fun remoteExists(path: String): Boolean = manifestFiles.has(path) && !manifestFiles.isNull(path)
+        suspend fun fetch(path: String): ByteArray? {
+            if (!remoteExists(path)) return null
+            return store.get(path)
+        }
+        suspend fun upload(path: String, bytes: ByteArray): String {
+            onProgress("上传 ${path.substringAfterLast('/')}…")
+            store.put(path, bytes)
+            putManifestSig(manifestFiles, path, bytes, now)
+            manifestChanged = true
+            return remoteSig(path)
+        }
+        fun remember(path: String, localHash: String, remoteSig: String, base: Map<String, String>) {
+            if (localHash.isBlank() && remoteSig.isBlank() && base.isEmpty()) return
+            nextQuiet[path] = QuietFileState(localHash, remoteSig, base)
+        }
+
+        // ---- calendar.json ----
+        val localEventsAll = repository.getAllEvents()
+        val seedEvents = localEventsAll.filter { it.isSeedEventForSync() }
+        val localEvents = localEventsAll.filterNot { it.isSeedEventForSync() }
+        val localWin = localEvents.map(::calendarEventToWindows)
+        val localWinFp = localWin.associate { it.id to it.fingerprint() }
+        val existingById = localEventsAll.associateBy { it.id }
+        fun entitiesFor(winEvents: List<WinCalendarEvent>): List<CalendarEventEntity> =
+            winEvents.map { windowsCalendarToEntity(it, existingById[it.id]) } + seedEvents
+        fun localHashFor(winEvents: List<WinCalendarEvent>): String =
+            WindowsHash.ofBytes(serializeCalendarEventsForSync(winEvents.map { windowsCalendarToEntity(it, existingById[it.id]) }))
+        val localCalHash = localHashFor(localWin)
+        val calStored = state.quietFiles[WIN_CALENDAR_FILE] ?: QuietFileState()
+        val calRemoteSigCurrent = remoteSig(WIN_CALENDAR_FILE)
+        val calRemoteExists = remoteExists(WIN_CALENDAR_FILE)
+        val localCalHasContent = localWin.isNotEmpty()
+        val localCalChanged = if (calStored.localHash.isBlank()) localCalHasContent else calStored.localHash != localCalHash
+        val remoteCalChanged = calRemoteExists && (calStored.remoteSig.isBlank() || calStored.remoteSig != calRemoteSigCurrent)
+        var finalCalWin = localWin
+        var calBaseFinal = calStored.base
+        var calLocalHashFinal = localCalHash
+        var calRemoteSigFinal = calStored.remoteSig
+
+        when {
+            action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL -> {
+                if (calRemoteExists) {
+                    val bytes = fetch(WIN_CALENDAR_FILE)
+                    if (bytes != null) {
+                        val remoteWin = parseWindowsCalendar(String(bytes, Charsets.UTF_8))
+                        val finalList = if (action == SyncAction.OVERWRITE_LOCAL) {
+                            remoteWin
+                        } else {
+                            mergeCalendarEvents(localWin, remoteWin, calStored.base, "remoteWins").merged
+                        }
+                        finalCalWin = finalList
+                        if (finalList.associate { it.id to it.fingerprint() } != localWinFp) {
+                            calendarToApply = entitiesFor(finalList)
+                        }
+                        calLocalHashFinal = localHashFor(finalList)
+                        calRemoteSigFinal = calRemoteSigCurrent
+                        calBaseFinal = remoteWin.associate { it.id to it.fingerprint() }
+                    } else {
+                        calRemoteSigFinal = ""
+                    }
+                } else {
+                    calRemoteSigFinal = ""
+                }
+            }
+            action == SyncAction.UPLOAD || action == SyncAction.OVERWRITE_REMOTE -> {
+                if (localCalHasContent || calStored.localHash.isNotBlank()) {
+                    val bytes = serializeCalendarEventsForSync(localEvents)
+                    calRemoteSigFinal = if (action == SyncAction.OVERWRITE_REMOTE ||
+                        !manifestObjectMatchesBytes(manifestFiles.optJSONObject(WIN_CALENDAR_FILE), bytes)
+                    ) {
+                        upload(WIN_CALENDAR_FILE, bytes)
+                    } else {
+                        calRemoteSigCurrent
+                    }
+                    calBaseFinal = localWinFp
+                }
+                calLocalHashFinal = localCalHash
+            }
+            else -> {
+                when {
+                    !calRemoteExists -> {
+                        calRemoteSigFinal = ""
+                        if (localCalChanged && uploadEnabled && (localCalHasContent || calStored.localHash.isNotBlank())) {
+                            val bytes = serializeCalendarEventsForSync(localEvents)
+                            calRemoteSigFinal = upload(WIN_CALENDAR_FILE, bytes)
+                            calBaseFinal = localWinFp
+                        }
+                    }
+                    !remoteCalChanged -> {
+                        calRemoteSigFinal = calRemoteSigCurrent
+                        if (localCalChanged && uploadEnabled) {
+                            val bytes = serializeCalendarEventsForSync(localEvents)
+                            calRemoteSigFinal = upload(WIN_CALENDAR_FILE, bytes)
+                            calBaseFinal = localWinFp
+                        }
+                    }
+                    else -> {
+                        val bytes = fetch(WIN_CALENDAR_FILE)
+                        if (bytes != null) {
+                            val remoteWin = parseWindowsCalendar(String(bytes, Charsets.UTF_8))
+                            val merged = mergeCalendarEvents(localWin, remoteWin, calStored.base, policy)
+                            finalCalWin = merged.merged
+                            if (merged.localNeedsWrite) calendarToApply = entitiesFor(merged.merged)
+                            if (merged.remoteNeedsUpload && uploadEnabled) {
+                                val uploadBytes = serializeWindowsCalendar(merged.merged)
+                                calRemoteSigFinal = upload(WIN_CALENDAR_FILE, uploadBytes)
+                                calBaseFinal = merged.base
+                            } else {
+                                calRemoteSigFinal = calRemoteSigCurrent
+                                calBaseFinal = remoteWin.associate { it.id to it.fingerprint() }
+                            }
+                            calLocalHashFinal = localHashFor(finalCalWin)
+                        } else {
+                            calRemoteSigFinal = ""
+                            if (localCalChanged && uploadEnabled) {
+                                val uploadBytes = serializeCalendarEventsForSync(localEvents)
+                                calRemoteSigFinal = upload(WIN_CALENDAR_FILE, uploadBytes)
+                                calBaseFinal = localWinFp
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        remember(WIN_CALENDAR_FILE, calLocalHashFinal, calRemoteSigFinal, calBaseFinal)
+
+        // ---- review.json ----
+        val reviewName = WIN_REVIEW_FILE.removePrefix(".quiet/")
+        val localReviewRaw = repository.readQuietFile(reviewName)
+        val localReview = localReviewRaw?.let { parseWindowsReview(String(it, Charsets.UTF_8)) } ?: WinReviewStore()
+        val localReviewHash = localReviewRaw?.let { WindowsHash.ofBytes(it) } ?: ""
+        val localReviewHasContent = localReview.cards.isNotEmpty() || localReview.log.isNotEmpty()
+        val revStored = state.quietFiles[WIN_REVIEW_FILE] ?: QuietFileState()
+        val revRemoteSigCurrent = remoteSig(WIN_REVIEW_FILE)
+        val revRemoteExists = remoteExists(WIN_REVIEW_FILE)
+        val localRevChanged = if (revStored.localHash.isBlank()) localReviewHasContent else revStored.localHash != localReviewHash
+        val remoteRevChanged = revRemoteExists && (revStored.remoteSig.isBlank() || revStored.remoteSig != revRemoteSigCurrent)
+        var revBaseFinal = revStored.base
+        var revRemoteSigFinal = revStored.remoteSig
+
+        when {
+            action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL -> {
+                if (revRemoteExists) {
+                    val bytes = fetch(WIN_REVIEW_FILE)
+                    if (bytes != null) {
+                        val remoteStore = parseWindowsReview(String(bytes, Charsets.UTF_8))
+                        if (action == SyncAction.OVERWRITE_LOCAL) {
+                            if (localReviewRaw == null || !localReviewRaw.contentEquals(bytes)) reviewBytesToWrite = bytes
+                            revBaseFinal = remoteStore.cards.associate { it.id to it.fingerprint() }
+                        } else {
+                            val cards = mergeReviewCards(localReview.cards, remoteStore.cards, revStored.base, "remoteWins")
+                            val logs = mergeReviewLogs(localReview.log, remoteStore.log)
+                            val mergedStore = WinReviewStore(cards.merged, logs.merged)
+                            val localNeeds = cards.localNeedsWrite || logs.localNeedsWrite ||
+                                (localReviewRaw == null && (mergedStore.cards.isNotEmpty() || mergedStore.log.isNotEmpty()))
+                            if (localNeeds) reviewBytesToWrite = serializeWindowsReview(mergedStore)
+                            revBaseFinal = remoteStore.cards.associate { it.id to it.fingerprint() }
+                        }
+                        revRemoteSigFinal = revRemoteSigCurrent
+                    } else {
+                        revRemoteSigFinal = ""
+                    }
+                } else {
+                    revRemoteSigFinal = ""
+                }
+            }
+            action == SyncAction.UPLOAD || action == SyncAction.OVERWRITE_REMOTE -> {
+                if (localReviewHasContent || revStored.localHash.isNotBlank()) {
+                    val bytes = localReviewRaw ?: serializeWindowsReview(localReview)
+                    revRemoteSigFinal = if (action == SyncAction.OVERWRITE_REMOTE ||
+                        !manifestObjectMatchesBytes(manifestFiles.optJSONObject(WIN_REVIEW_FILE), bytes)
+                    ) {
+                        upload(WIN_REVIEW_FILE, bytes)
+                    } else {
+                        revRemoteSigCurrent
+                    }
+                    revBaseFinal = localReview.cards.associate { it.id to it.fingerprint() }
+                }
+            }
+            else -> {
+                when {
+                    !revRemoteExists -> {
+                        revRemoteSigFinal = ""
+                        if (localRevChanged && uploadEnabled && (localReviewHasContent || revStored.localHash.isNotBlank())) {
+                            val bytes = localReviewRaw ?: serializeWindowsReview(localReview)
+                            revRemoteSigFinal = upload(WIN_REVIEW_FILE, bytes)
+                            revBaseFinal = localReview.cards.associate { it.id to it.fingerprint() }
+                        }
+                    }
+                    !remoteRevChanged -> {
+                        revRemoteSigFinal = revRemoteSigCurrent
+                        if (localRevChanged && uploadEnabled) {
+                            val bytes = localReviewRaw ?: serializeWindowsReview(localReview)
+                            revRemoteSigFinal = upload(WIN_REVIEW_FILE, bytes)
+                            revBaseFinal = localReview.cards.associate { it.id to it.fingerprint() }
+                        }
+                    }
+                    else -> {
+                        val bytes = fetch(WIN_REVIEW_FILE)
+                        if (bytes != null) {
+                            val remoteStore = parseWindowsReview(String(bytes, Charsets.UTF_8))
+                            val cards = mergeReviewCards(localReview.cards, remoteStore.cards, revStored.base, policy)
+                            val logs = mergeReviewLogs(localReview.log, remoteStore.log)
+                            val mergedStore = WinReviewStore(cards.merged, logs.merged)
+                            val localNeeds = cards.localNeedsWrite || logs.localNeedsWrite ||
+                                (localReviewRaw == null && (mergedStore.cards.isNotEmpty() || mergedStore.log.isNotEmpty()))
+                            val remoteNeeds = cards.remoteNeedsUpload || logs.remoteNeedsUpload
+                            if (localNeeds) reviewBytesToWrite = serializeWindowsReview(mergedStore)
+                            if (remoteNeeds && uploadEnabled) {
+                                val upBytes = serializeWindowsReview(mergedStore)
+                                revRemoteSigFinal = upload(WIN_REVIEW_FILE, upBytes)
+                                revBaseFinal = cards.base
+                            } else {
+                                revRemoteSigFinal = revRemoteSigCurrent
+                                revBaseFinal = remoteStore.cards.associate { it.id to it.fingerprint() }
+                            }
+                        } else {
+                            revRemoteSigFinal = ""
+                            if (localRevChanged && uploadEnabled) {
+                                val upBytes = localReviewRaw ?: serializeWindowsReview(localReview)
+                                revRemoteSigFinal = upload(WIN_REVIEW_FILE, upBytes)
+                                revBaseFinal = localReview.cards.associate { it.id to it.fingerprint() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val finalReviewBytes = reviewBytesToWrite
+        val finalReviewHash = finalReviewBytes?.let { WindowsHash.ofBytes(it) } ?: localReviewHash
+        remember(WIN_REVIEW_FILE, finalReviewHash, revRemoteSigFinal, revBaseFinal)
+
+        // ---- exams.json ----
+        val examName = WIN_EXAMS_FILE.removePrefix(".quiet/")
+        val localExamRaw = repository.readQuietFile(examName)
+        val localExams = localExamRaw?.let { parseWindowsExams(String(it, Charsets.UTF_8)) } ?: emptyList()
+        val localExamHash = localExamRaw?.let { WindowsHash.ofBytes(it) } ?: ""
+        val localExamHasContent = localExams.isNotEmpty()
+        val examStored = state.quietFiles[WIN_EXAMS_FILE] ?: QuietFileState()
+        val examRemoteSigCurrent = remoteSig(WIN_EXAMS_FILE)
+        val examRemoteExists = remoteExists(WIN_EXAMS_FILE)
+        val localExamChanged = if (examStored.localHash.isBlank()) localExamHasContent else examStored.localHash != localExamHash
+        val remoteExamChanged = examRemoteExists && (examStored.remoteSig.isBlank() || examStored.remoteSig != examRemoteSigCurrent)
+        var examRemoteSigFinal = examStored.remoteSig
+
+        when {
+            action == SyncAction.DOWNLOAD || action == SyncAction.OVERWRITE_LOCAL -> {
+                if (examRemoteExists) {
+                    val bytes = fetch(WIN_EXAMS_FILE)
+                    if (bytes != null) {
+                        val remoteList = parseWindowsExams(String(bytes, Charsets.UTF_8))
+                        if (action == SyncAction.OVERWRITE_LOCAL) {
+                            if (localExamRaw == null || !localExamRaw.contentEquals(bytes)) examBytesToWrite = bytes
+                        } else {
+                            val merged = mergeExamRecords(localExams, remoteList)
+                            if (merged.localNeedsWrite) examBytesToWrite = serializeWindowsExams(merged.merged)
+                        }
+                        examRemoteSigFinal = examRemoteSigCurrent
+                    } else {
+                        examRemoteSigFinal = ""
+                    }
+                } else {
+                    examRemoteSigFinal = ""
+                }
+            }
+            action == SyncAction.UPLOAD || action == SyncAction.OVERWRITE_REMOTE -> {
+                if (localExamHasContent || examStored.localHash.isNotBlank()) {
+                    val bytes = localExamRaw ?: serializeWindowsExams(localExams)
+                    examRemoteSigFinal = if (action == SyncAction.OVERWRITE_REMOTE ||
+                        !manifestObjectMatchesBytes(manifestFiles.optJSONObject(WIN_EXAMS_FILE), bytes)
+                    ) {
+                        upload(WIN_EXAMS_FILE, bytes)
+                    } else {
+                        examRemoteSigCurrent
+                    }
+                }
+            }
+            else -> {
+                when {
+                    !examRemoteExists -> {
+                        examRemoteSigFinal = ""
+                        if (localExamChanged && uploadEnabled && (localExamHasContent || examStored.localHash.isNotBlank())) {
+                            val bytes = localExamRaw ?: serializeWindowsExams(localExams)
+                            examRemoteSigFinal = upload(WIN_EXAMS_FILE, bytes)
+                        }
+                    }
+                    !remoteExamChanged -> {
+                        examRemoteSigFinal = examRemoteSigCurrent
+                        if (localExamChanged && uploadEnabled) {
+                            val bytes = localExamRaw ?: serializeWindowsExams(localExams)
+                            examRemoteSigFinal = upload(WIN_EXAMS_FILE, bytes)
+                        }
+                    }
+                    else -> {
+                        val bytes = fetch(WIN_EXAMS_FILE)
+                        if (bytes != null) {
+                            val remoteList = parseWindowsExams(String(bytes, Charsets.UTF_8))
+                            val merged = mergeExamRecords(localExams, remoteList)
+                            if (merged.localNeedsWrite) examBytesToWrite = serializeWindowsExams(merged.merged)
+                            if (merged.remoteNeedsUpload && uploadEnabled) {
+                                examRemoteSigFinal = upload(WIN_EXAMS_FILE, serializeWindowsExams(merged.merged))
+                            } else {
+                                examRemoteSigFinal = examRemoteSigCurrent
+                            }
+                        } else {
+                            examRemoteSigFinal = ""
+                            if (localExamChanged && uploadEnabled) {
+                                val upBytes = localExamRaw ?: serializeWindowsExams(localExams)
+                                examRemoteSigFinal = upload(WIN_EXAMS_FILE, upBytes)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val finalExamBytes = examBytesToWrite
+        val finalExamHash = finalExamBytes?.let { WindowsHash.ofBytes(it) } ?: localExamHash
+        remember(WIN_EXAMS_FILE, finalExamHash, examRemoteSigFinal, emptyMap())
+
+        return QuietSyncPlan(
+            quietFiles = nextQuiet,
+            calendarEvents = calendarToApply,
+            reviewBytes = reviewBytesToWrite,
+            examBytes = examBytesToWrite,
+            manifestChanged = manifestChanged,
+        )
+    }
+
     private suspend fun downloadRemoteAssets(
         store: WindowsObjectStore,
         remote: RemoteWindowsBundle,
@@ -1611,6 +2000,19 @@ class WindowsSyncManager(
             val stamp = assetStampsObj.optString(cloud)
             if (cloud.isNotBlank() && stamp.isNotBlank()) assetStamps[cloud] = stamp
         }
+        val quietObj = root.optJSONObject("quietFiles") ?: JSONObject()
+        val quietFiles = LinkedHashMap<String, QuietFileState>()
+        quietObj.keys().asSequence().forEach { path ->
+            val o = quietObj.optJSONObject(path) ?: return@forEach
+            val baseObj = o.optJSONObject("base") ?: JSONObject()
+            val base = LinkedHashMap<String, String>()
+            baseObj.keys().asSequence().forEach { id -> base[id] = baseObj.optString(id) }
+            quietFiles[path] = QuietFileState(
+                localHash = o.optString("local", ""),
+                remoteSig = o.optString("remote", ""),
+                base = base,
+            )
+        }
         return StoredState(
             lastSyncAt = root.optLong("lastSyncAt", 0L),
             docs = docs,
@@ -1619,6 +2021,7 @@ class WindowsSyncManager(
             assetSigs = assetSigs,
             assetHashes = assetHashes,
             assetStamps = assetStamps,
+            quietFiles = quietFiles,
         )
     }
 
@@ -1653,6 +2056,19 @@ class WindowsSyncManager(
         val assetStamps = JSONObject()
         state.assetStamps.forEach { (cloud, stamp) -> assetStamps.put(cloud, stamp) }
         root.put("assetStamps", assetStamps)
+        val quiet = JSONObject()
+        state.quietFiles.forEach { (path, s) ->
+            val base = JSONObject()
+            s.base.forEach { (id, fp) -> base.put(id, fp) }
+            quiet.put(
+                path,
+                JSONObject()
+                    .put("local", s.localHash)
+                    .put("remote", s.remoteSig)
+                    .put("base", base),
+            )
+        }
+        root.put("quietFiles", quiet)
         runCatching {
             stateFile.parentFile?.mkdirs()
             stateFile.writeText(root.toString(2), Charsets.UTF_8)
