@@ -116,8 +116,8 @@ class AiClient(private val paths: AppPaths) {
         }
         val connection = (URL(endpointUrl(config.endpoint)).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 20_000
-            readTimeout = 120_000
+            connectTimeout = 15_000
+            readTimeout = 300_000
             doOutput = true
             useCaches = false
             setRequestProperty("Content-Type", "application/json")

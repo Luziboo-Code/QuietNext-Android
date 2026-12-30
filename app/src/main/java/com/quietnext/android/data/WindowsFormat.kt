@@ -12,6 +12,7 @@ enum class WindowsDocFormat(val extension: String) {
     MARKDOWN("md"),
     EXCALIDRAW("excalidraw"),
     SQLITE("sqlite"),
+    EPUB("epub"),
 }
 
 data class WindowsParsedDoc(
@@ -30,6 +31,7 @@ object WindowsFormat {
             "md", "markdown", "mdown" -> WindowsDocFormat.MARKDOWN
             "excalidraw" -> WindowsDocFormat.EXCALIDRAW
             "sqlite" -> WindowsDocFormat.SQLITE
+            "epub" -> WindowsDocFormat.EPUB
             else -> null
         }
     }

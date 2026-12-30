@@ -67,7 +67,9 @@ import com.quietnext.android.core.QTextButton
 import com.quietnext.android.core.RatingStars
 import com.quietnext.android.core.useQuietColors
 import com.quietnext.android.data.AiConfig
+import com.quietnext.android.data.AiDocsParser
 import com.quietnext.android.data.AiMessage
+import com.quietnext.android.data.AiProviders
 import com.quietnext.android.data.AiMessageEntity
 import com.quietnext.android.data.BookmarkFetcher
 import com.quietnext.android.data.BookmarkInfo
@@ -153,6 +155,8 @@ fun AiPanelDialog(
     selectedText: String,
     container: AppContainer,
     onInsert: (String) -> Unit,
+    onReplaceCurrent: (String) -> Unit,
+    onReplaceDocument: (String, String) -> Unit,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -160,6 +164,8 @@ fun AiPanelDialog(
     val settings by container.settingsStore.settings.collectAsStateWithLifecycle()
     val messages by container.repository.observeAiMessages(doc.id)
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val folders by container.repository.folders.collectAsStateWithLifecycle(initialValue = emptyList())
+    val documents by container.repository.activeDocuments.collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
@@ -167,20 +173,124 @@ fun AiPanelDialog(
     var sending by remember { mutableStateOf(false) }
     var partial by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
     var includeDoc by remember { mutableStateOf(true) }
     var includeSelection by remember { mutableStateOf(selectedText.isNotBlank()) }
-    val configured = settings.aiEndpoint.isNotBlank() && settings.aiModel.isNotBlank() && settings.aiKey.isNotBlank()
+    var showPicker by remember { mutableStateOf(false) }
+    var pickerQuery by remember { mutableStateOf("") }
+    var selectedRefs by remember { mutableStateOf(setOf<String>()) }
+    var shutFolders by remember { mutableStateOf(setOf<String>()) }
+    var modeEach by remember { mutableStateOf(false) }
+    val key = AiProviders.keyFor(settings, settings.aiEndpoint)
+    val configured = settings.aiEndpoint.isNotBlank() && settings.aiModel.isNotBlank() && key.isNotBlank()
     val skills = remember { container.aiClient.skillNames() }
-    val itemCount = messages.size + if (partial.isNotEmpty() || sending) 1 else 0
+    val allDocs = remember(documents, doc.id) {
+        documents.filter { it.id != doc.id && (it.kind == DocKind.DOC || it.kind == DocKind.MARKDOWN) }
+    }
+    val foldersById = remember(folders) { folders.associateBy { it.id } }
+    fun folderAncestorsContains(folderId: String?, ancestor: String): Boolean {
+        var cursor = folderId
+        var hops = 0
+        while (cursor != null && hops++ < 64) {
+            if (cursor == ancestor) return true
+            cursor = foldersById[cursor]?.parentId
+        }
+        return false
+    }
+    fun docUnderFolder(document: DocumentEntity, folderId: String): Boolean =
+        folderAncestorsContains(document.folderId, folderId) || folderAncestorsContains(document.parentId, folderId)
+    val pickedFolderIds = selectedRefs.filter { id -> folders.any { it.id == id } }.toSet()
+    val pickedDocs = allDocs.filter { d -> d.id in selectedRefs || pickedFolderIds.any { docUnderFolder(d, it) } }
 
+    data class PickRow(val id: String, val title: String, val folder: Boolean, val depth: Int, val picked: Boolean, val shut: Boolean)
+    fun buildRows(): List<PickRow> {
+        val query = pickerQuery.trim().lowercase()
+        fun docMatch(d: DocumentEntity): Boolean = query.isEmpty() || d.title.lowercase().contains(query)
+        fun folderMatch(f: FolderEntity): Boolean {
+            if (query.isEmpty()) return true
+            if (f.name.lowercase().contains(query)) return true
+            if (folders.any { it.parentId == f.id && folderMatch(it) }) return true
+            return allDocs.any { it.folderId == f.id && docMatch(it) }
+        }
+        fun docPicked(d: DocumentEntity): Boolean = d.id in selectedRefs || pickedFolderIds.any { docUnderFolder(d, it) }
+        val out = mutableListOf<PickRow>()
+        fun emitDoc(d: DocumentEntity, depth: Int) {
+            if (!docMatch(d)) return
+            out.add(PickRow(d.id, d.title.ifBlank { "未命名文档" }, false, depth, docPicked(d), false))
+            allDocs.filter { it.parentId == d.id }.sortedBy { it.title.lowercase() }.forEach { emitDoc(it, depth + 1) }
+        }
+        fun emitFolder(f: FolderEntity, depth: Int) {
+            if (!folderMatch(f)) return
+            val closed = query.isEmpty() && f.id in shutFolders
+            out.add(PickRow(f.id, f.name, true, depth, f.id in selectedRefs, closed))
+            if (closed) return
+            folders.filter { it.parentId == f.id }.sortedWith(compareBy<FolderEntity> { it.sortOrder }.thenBy { it.name.lowercase() })
+                .forEach { emitFolder(it, depth + 1) }
+            allDocs.filter { it.folderId == f.id && it.parentId == null }.sortedBy { it.title.lowercase() }
+                .forEach { emitDoc(it, depth + 1) }
+        }
+        folders.filter { it.parentId == null }.sortedWith(compareBy<FolderEntity> { it.sortOrder }.thenBy { it.name.lowercase() })
+            .forEach { emitFolder(it, 0) }
+        allDocs.filter { it.folderId == null && it.parentId == null }.sortedBy { it.title.lowercase() }
+            .forEach { emitDoc(it, 0) }
+        return out
+    }
+    val pickRows = remember(folders, allDocs, selectedRefs, shutFolders, pickerQuery, doc.id) { buildRows() }
+
+    val itemCount = messages.size + if (partial.isNotEmpty() || sending) 1 else 0
     LaunchedEffect(itemCount) {
         if (itemCount > 0) runCatching { listState.animateScrollToItem(itemCount - 1) }
+    }
+
+    fun selectedMaterial(startDoc: DocumentEntity): String {
+        val capPer = 40_000
+        var left = 120_000
+        val extras = pickedDocs.filter { it.id != startDoc.id }
+        val sb = StringBuilder()
+        for (d in extras) {
+            if (left <= 0) break
+            val text = MarkdownParser.plainText(d.content)
+            if (text.isBlank()) continue
+            val cap = minOf(capPer, left)
+            val body = if (text.length > cap) text.take(cap) + "\n\n（文档过长，后面已截断）" else text
+            left -= minOf(cap, body.length)
+            sb.append("【${d.title}】\n$body\n\n")
+        }
+        return sb.toString()
+    }
+
+    fun replacePickedDocument(reply: String) {
+        val docs = pickedDocs
+        if (docs.isEmpty()) return
+        var pairs = AiDocsParser.docsInReply(reply)
+        if (pairs.isEmpty()) pairs = AiDocsParser.sectionsInReply(reply, docs.map { it.title })
+        if (pairs.isEmpty()) {
+            error = "回复里没有按文档分开的内容：可让 AI 在每篇前加「## 标题」，或给出 docs JSON"
+            return
+        }
+        var done = 0
+        var missed = 0
+        for ((title, content) in pairs) {
+            val target = docs.firstOrNull { it.title.trim() == title.trim() || it.title.trim().ifBlank { "未命名文档" } == title.trim() }
+            if (target == null) {
+                missed++
+                continue
+            }
+            onReplaceDocument(target.id, content)
+            done++
+        }
+        notice = when {
+            done == 0 -> "回复里的标题与所选文档对不上，没有替换"
+            missed > 0 -> "已替换 $done 篇，$missed 篇未找到"
+            else -> "已替换 $done 篇文档"
+        }
     }
 
     fun send() {
         val prompt = input.trim()
         if (prompt.isEmpty() || sending || !configured) return
         error = null
+        notice = null
         sending = true
         partial = ""
         input = ""
@@ -196,33 +306,92 @@ fun AiPanelDialog(
                         createdAt = System.currentTimeMillis(),
                     ),
                 )
-                val systemParts = mutableListOf(container.aiClient.buildSystemPrompt())
-                if (includeDoc) {
-                    systemParts.add("以下是当前打开文档《${doc.title.ifBlank { "未命名文档" }}》的全文（Markdown）：\n\n${doc.content}")
+                val baseSystem = container.aiClient.buildSystemPrompt()
+                val config = AiConfig(settings.aiEndpoint, settings.aiModel, key)
+                val picked = pickedDocs
+                if (modeEach && picked.isNotEmpty()) {
+                    val done = mutableListOf<String>()
+                    val failed = mutableListOf<String>()
+                    picked.forEachIndexed { index, target ->
+                        partial = "正在分别处理 ${index + 1}/${picked.size}：${target.title}"
+                        runCatching {
+                            val systemParts = mutableListOf(baseSystem)
+                            systemParts.add("请改写下面这篇文档《${target.title}》的正文；只输出改写后的完整 Markdown 正文，不要解释。")
+                            val plain = MarkdownParser.plainText(target.content).let {
+                                if (it.length > 40_000) it.take(40_000) + "\n\n（文档过长，后面已截断）" else it
+                            }
+                            systemParts.add("文档《${target.title}》内容：\n$plain")
+                            if (includeSelection && selectedText.isNotBlank()) {
+                                systemParts.add("用户在文档中选中的文字：\n$selectedText")
+                            }
+                            container.aiClient.chat(
+                                config,
+                                listOf(
+                                    AiMessage("system", systemParts.joinToString("\n\n---\n\n")),
+                                    AiMessage("user", prompt),
+                                ),
+                            )
+                        }.onSuccess { reply ->
+                            onReplaceDocument(target.id, reply.trim())
+                            done.add(target.title)
+                        }.onFailure {
+                            failed.add("${target.title}（${it.message ?: "失败"}）")
+                        }
+                    }
+                    partial = ""
+                    val summary = buildString {
+                        append("已分别替换 ${done.size} 篇文档")
+                        if (done.isNotEmpty()) append("：${done.joinToString("、")}")
+                        if (failed.isNotEmpty()) append("。失败 ${failed.size} 篇：${failed.joinToString("、")}")
+                    }
+                    repo.saveAiMessage(
+                        AiMessageEntity(
+                            id = repo.newId(),
+                            documentId = doc.id,
+                            role = "assistant",
+                            content = summary,
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    notice = summary
+                    if (failed.isNotEmpty()) error = summary
+                } else {
+                    val systemParts = mutableListOf(baseSystem)
+                    if (includeDoc) {
+                        val body = doc.content.let { if (it.length > 60_000) it.take(60_000) + "\n\n（内容过长，后面已截断）" else it }
+                        systemParts.add("以下是当前打开文档《${doc.title.ifBlank { "未命名文档" }}》的全文（Markdown）：\n\n$body")
+                    }
+                    if (includeSelection && selectedText.isNotBlank()) {
+                        systemParts.add("用户在文档中选中的文字：\n\n$selectedText")
+                    }
+                    val material = selectedMaterial(doc)
+                    if (material.isNotBlank() || picked.isNotEmpty()) {
+                        val names = picked.joinToString("、") { it.title }
+                        systemParts.add(
+                            "用户引用了多篇文档，并会把你的回答整体写入当前文档。若需要分别替换所选文档，请在回复中按文档输出 docs JSON（{\"docs\":[{\"title\":\"标题\",\"content\":\"正文\"}]}）或为每篇使用「## 标题」分节。所选文档：$names\n\n$material",
+                        )
+                    }
+                    val history = messages
+                        .filter { it.role == "user" || it.role == "assistant" }
+                        .map { AiMessage(it.role, it.content) }
+                    val apiMessages = listOf(AiMessage("system", systemParts.joinToString("\n\n---\n\n"))) +
+                        history + AiMessage("user", prompt)
+                    val reply = container.aiClient.chat(
+                        config = config,
+                        messages = apiMessages,
+                        onProgress = { partial = it },
+                    )
+                    repo.saveAiMessage(
+                        AiMessageEntity(
+                            id = repo.newId(),
+                            documentId = doc.id,
+                            role = "assistant",
+                            content = reply,
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    partial = ""
                 }
-                if (includeSelection && selectedText.isNotBlank()) {
-                    systemParts.add("用户在文档中选中的文字：\n\n$selectedText")
-                }
-                val history = messages
-                    .filter { it.role == "user" || it.role == "assistant" }
-                    .map { AiMessage(it.role, it.content) }
-                val apiMessages = listOf(AiMessage("system", systemParts.joinToString("\n\n---\n\n"))) +
-                    history + AiMessage("user", prompt)
-                val reply = container.aiClient.chat(
-                    config = AiConfig(settings.aiEndpoint, settings.aiModel, settings.aiKey),
-                    messages = apiMessages,
-                    onProgress = { partial = it },
-                )
-                repo.saveAiMessage(
-                    AiMessageEntity(
-                        id = repo.newId(),
-                        documentId = doc.id,
-                        role = "assistant",
-                        content = reply,
-                        createdAt = System.currentTimeMillis(),
-                    ),
-                )
-                partial = ""
             } catch (throwable: Throwable) {
                 partial = ""
                 error = throwable.message ?: "AI 请求失败"
@@ -253,7 +422,7 @@ fun AiPanelDialog(
         },
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -261,12 +430,88 @@ fun AiPanelDialog(
             if (selectedText.isNotBlank()) {
                 ChoiceChip("引用选中文字", includeSelection) { includeSelection = !includeSelection }
             }
+            QTextButton(
+                text = if (pickedDocs.isEmpty()) "引用文档…" else "引用文档（${pickedDocs.size}）",
+                onClick = { showPicker = !showPicker },
+                primary = showPicker,
+            )
+            if (pickedDocs.isNotEmpty()) {
+                ChoiceChip("整体替换", !modeEach) { modeEach = false }
+                ChoiceChip("分别替换", modeEach) { modeEach = true }
+            }
+        }
+        if (showPicker) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("勾选要一起交给 AI 的文档或文件夹", style = MaterialTheme.typography.labelSmall, color = colors.secondaryText)
+                OutlinedTextField(
+                    value = pickerQuery,
+                    onValueChange = { pickerQuery = it },
+                    placeholder = { Text("搜索文档或文件夹") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 210.dp).verticalScroll(rememberScrollState())
+                        .border(1.dp, colors.divider, RoundedCornerShape(10.dp)).padding(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    if (pickRows.isEmpty()) {
+                        Text("没有匹配的文档或文件夹", color = colors.tertiaryText, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
+                    }
+                    pickRows.forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    selectedRefs = if (row.id in selectedRefs) selectedRefs - row.id else selectedRefs + row.id
+                                }
+                                .padding(start = 6.dp + (row.depth * 16).dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                if (row.picked) "✓" else "　",
+                                color = colors.primary,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            QIcon(if (row.folder) R.drawable.ic_qn_folder else R.drawable.ic_qn_file_text, contentDescription = null, tint = colors.secondaryText, modifier = Modifier.size(15.dp))
+                            Text(
+                                row.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (row.folder) {
+                                QIconButton(
+                                    icon = if (row.shut) R.drawable.ic_qn_chevron_right else R.drawable.ic_qn_chevron_left,
+                                    contentDescription = if (row.shut) "展开" else "收起",
+                                    onClick = {
+                                        shutFolders = if (row.id in shutFolders) shutFolders - row.id else shutFolders + row.id
+                                    },
+                                    modifier = Modifier.size(30.dp),
+                                    tint = colors.tertiaryText,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (pickedDocs.isNotEmpty()) {
+                    Text(
+                        "已选 ${pickedDocs.size} 篇：${pickedDocs.take(4).joinToString("、") { it.title }}${if (pickedDocs.size > 4) " 等" else ""}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.secondaryText,
+                    )
+                }
+            }
         }
         if (!configured) {
             EmptyState(
                 icon = R.drawable.ic_qn_ai,
                 title = "还没有配置 AI 助手",
-                description = "在 设置 › AI 配置 中填写 OpenAI 兼容接口、模型名称与密钥。密钥只保存在本机，并通过 Android Keystore 加密。",
+                description = "在 设置 › AI 配置 中选择服务商或新建配置，填写模型与密钥。密钥只保存在本机，并通过 Android Keystore 加密。",
                 actionLabel = "前往 AI 设置",
                 onAction = {
                     onDismiss()
@@ -287,7 +532,7 @@ fun AiPanelDialog(
                         Text("让 AI 帮你润色、改写、总结或续写", style = MaterialTheme.typography.titleMedium, color = colors.text)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "回答可以一键插入到编辑器当前光标处。长回答达到长度上限时会自动续写。",
+                            "可引用多篇文档或文件夹一起处理；回答可以插入光标、整体替换当前文档，或分别替换所选文档。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.secondaryText,
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -305,7 +550,14 @@ fun AiPanelDialog(
                                 role = message.role,
                                 content = message.content,
                                 canInsert = true,
+                                pickedCount = pickedDocs.size,
                                 onInsert = { onInsert(message.content) },
+                                onReplaceCurrent = if (message.role == "assistant") {
+                                    { onReplaceCurrent(message.content); notice = "已整体替换当前文档" }
+                                } else null,
+                                onReplacePicked = if (message.role == "assistant" && pickedDocs.isNotEmpty()) {
+                                    { replacePickedDocument(message.content) }
+                                } else null,
                                 onCopy = { clipboard.setText(AnnotatedString(message.content)) },
                             )
                         }
@@ -323,6 +575,14 @@ fun AiPanelDialog(
                         }
                     }
                 }
+            }
+            notice?.let {
+                Text(
+                    text = it,
+                    color = colors.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                )
             }
             if (!error.isNullOrBlank()) {
                 Text(
@@ -364,7 +624,10 @@ private fun AiMessageBubble(
     content: String,
     canInsert: Boolean,
     streaming: Boolean = false,
+    pickedCount: Int = 0,
     onInsert: () -> Unit,
+    onReplaceCurrent: (() -> Unit)? = null,
+    onReplacePicked: (() -> Unit)? = null,
     onCopy: () -> Unit,
 ) {
     val colors = useQuietColors()
@@ -378,34 +641,24 @@ private fun AiMessageBubble(
                 .widthIn(max = 640.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(if (isUser) colors.primary else colors.card)
-                .then(
-                    if (isUser) Modifier else Modifier.border(1.dp, colors.divider, RoundedCornerShape(16.dp)),
-                )
+                .then(if (isUser) Modifier else Modifier.border(1.dp, colors.divider, RoundedCornerShape(16.dp)))
                 .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
             if (streaming) {
-                Text(
-                    "生成中…",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.secondaryText,
-                )
+                Text("生成中…", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText)
                 Spacer(Modifier.height(4.dp))
             }
             if (isUser) {
-                Text(
-                    content,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = Color.White,
-                )
+                Text(content, style = MaterialTheme.typography.bodyLarge, color = Color.White)
             } else {
-                MarkdownPreview(
-                    markdown = content,
-                    onWikiLink = { },
-                    onAssetClick = { },
-                )
+                MarkdownPreview(markdown = content, onWikiLink = { }, onAssetClick = { })
                 if (!streaming && content.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         QTextButton(
                             text = "插入到光标",
                             onClick = onInsert,
@@ -413,6 +666,12 @@ private fun AiMessageBubble(
                             icon = R.drawable.ic_qn_plus,
                             primary = true,
                         )
+                        if (onReplaceCurrent != null) {
+                            QTextButton(text = "整体替换", onClick = onReplaceCurrent, icon = R.drawable.ic_qn_note_replace)
+                        }
+                        if (onReplacePicked != null && pickedCount > 0) {
+                            QTextButton(text = "分别替换所选（$pickedCount）", onClick = onReplacePicked, icon = R.drawable.ic_qn_note_replace)
+                        }
                         QIconButton(
                             icon = R.drawable.ic_qn_copy,
                             contentDescription = "复制回答",
@@ -425,6 +684,7 @@ private fun AiMessageBubble(
         }
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // Comments / annotations

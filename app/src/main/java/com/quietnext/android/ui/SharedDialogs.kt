@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.quietnext.android.core.ColorSwatch
 import com.quietnext.android.core.QTextButton
+import com.quietnext.android.data.MoveTarget
 import com.quietnext.android.core.useQuietColors
 import com.quietnext.android.data.DocumentEntity
 import com.quietnext.android.data.FolderEntity
@@ -104,15 +105,63 @@ fun buildMoveOptions(
 fun MoveTargetDialog(
     title: String,
     options: List<MoveOption>,
+    recent: List<MoveTarget> = emptyList(),
     onSelect: (MoveOption) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = useQuietColors()
+    val recentOptions = recent.mapNotNull { r ->
+        val option = options.firstOrNull { it.folderId == r.folderId && it.parentDocumentId == r.parentDocumentId }
+            ?: options.firstOrNull { r.folderId != null && r.parentDocumentId == null && it.folderId == r.folderId && it.parentDocumentId == null }
+            ?: options.firstOrNull { r.folderId == null && r.parentDocumentId == null && it.folderId == null && it.parentDocumentId == null }
+        option?.let { it to r.label.ifBlank { it.label } }
+    }.distinctBy { it.first.folderId to it.first.parentDocumentId }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, fontWeight = FontWeight.SemiBold) },
         text = {
             LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                if (recentOptions.isNotEmpty()) {
+                    item(key = "recent-title") {
+                        Text(
+                            "最近目标",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.secondaryText,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                    items(recentOptions.size, key = { "recent:$it" }) { index ->
+                        val (option, label) = recentOptions[index]
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                .background(colors.primarySoft)
+                                .clickable {
+                                    onSelect(option)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            QIcon(
+                                icon = if (option.isFolder) R.drawable.ic_qn_folder else R.drawable.ic_qn_file_text,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.size(10.dp))
+                            Text(
+                                if (option.folderId == null && option.parentDocumentId == null) "主页" else label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    item(key = "recent-divider") {
+                        Text("全部目标", style = MaterialTheme.typography.labelMedium, color = colors.secondaryText, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
+                    }
+                }
                 items(options) { option ->
                     Row(
                         modifier = Modifier

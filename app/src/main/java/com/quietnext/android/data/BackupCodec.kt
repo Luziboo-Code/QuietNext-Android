@@ -25,11 +25,13 @@ data class LibraryBundle(
 data class LibraryArchive(
     val bundle: LibraryBundle,
     val assets: Map<String, ByteArray> = emptyMap(),
+    val epubs: Map<String, ByteArray> = emptyMap(),
 )
 
 object BackupCodec {
     const val MANIFEST_ENTRY = "manifest.json"
     const val ASSET_PREFIX = "assets/"
+    const val EPUB_PREFIX = "epubs/"
     private const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
     private const val MAX_ENTRY_BYTES = 128L * 1024 * 1024
 
@@ -45,6 +47,12 @@ object BackupCodec {
                 zip.write(bytes)
                 zip.closeEntry()
             }
+            archive.epubs.forEach { (name, bytes) ->
+                if (!isSafeAssetName(name)) return@forEach
+                zip.putNextEntry(ZipEntry(EPUB_PREFIX + name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
         }
         return output.toByteArray()
     }
@@ -52,6 +60,7 @@ object BackupCodec {
     fun decodeArchive(bytes: ByteArray): LibraryArchive {
         var manifest: String? = null
         val assets = mutableMapOf<String, ByteArray>()
+        val epubs = mutableMapOf<String, ByteArray>()
         var total = 0L
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             var entry: ZipEntry? = zip.nextEntry
@@ -62,7 +71,15 @@ object BackupCodec {
                         val data = readLimited(zip, MAX_ENTRY_BYTES)
                         total += data.size
                         manifest = data.toString(Charsets.UTF_8)
-                    } else if (name.startsWith(ASSET_PREFIX)) {
+                    } else if (name.startsWith(EPUB_PREFIX)) {
+                    val epubName = name.removePrefix(EPUB_PREFIX)
+                    if (isSafeAssetName(epubName) && epubName.endsWith(".epub", ignoreCase = true)) {
+                        val data = readLimited(zip, MAX_ENTRY_BYTES)
+                        total += data.size
+                        if (total > MAX_TOTAL_BYTES) throw IllegalArgumentException("备份文件过大")
+                        epubs[epubName] = data
+                    }
+                } else if (name.startsWith(ASSET_PREFIX)) {
                         val assetName = name.removePrefix(ASSET_PREFIX)
                         if (isSafeAssetName(assetName)) {
                             val data = readLimited(zip, MAX_ENTRY_BYTES)
@@ -79,7 +96,7 @@ object BackupCodec {
         val manifestJson = manifest ?: throw IllegalArgumentException("备份文件缺少 manifest.json")
         val bundle = decodeBundle(manifestJson)
         if (bundle.version > 1) throw IllegalArgumentException("此备份来自更新版本的应用，当前版本无法读取")
-        return LibraryArchive(bundle, assets)
+        return LibraryArchive(bundle, assets, epubs)
     }
 
     private fun readLimited(input: ZipInputStream, limit: Long): ByteArray {
@@ -175,6 +192,7 @@ object BackupCodec {
         put("encrypted", d.encrypted); put("sourceFormat", d.sourceFormat)
         put("sortOrder", d.sortOrder); put("excerpt", d.excerpt); put("wordCount", d.wordCount)
         putNullable("reminderAt", d.reminderAt)
+        put("epubChapter", d.epubChapter); put("epubStart", d.epubStart)
     }
 
     private fun documentFromJson(o: JSONObject) = DocumentEntity(
@@ -199,6 +217,8 @@ object BackupCodec {
         excerpt = o.optString("excerpt", ""),
         wordCount = o.optInt("wordCount", 0),
         reminderAt = o.nullableLong("reminderAt"),
+        epubChapter = o.optLong("epubChapter", 0L),
+        epubStart = o.optLong("epubStart", 0L),
     )
 
     private fun commentToJson(c: CommentEntity) = JSONObject().apply {

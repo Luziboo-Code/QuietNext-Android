@@ -36,9 +36,13 @@ internal data class WinMeta(
     val rating: Int = 0,
     val order: Long? = null,
     val rootOrder: Long? = null,
+    val epubChapter: Long = 0,
+    val epubStart: Long = 0,
 ) {
-    fun canonical(): String =
-        "$id|$created|$modified|$pinned|$starred|$rating|${order ?: ""}|${rootOrder ?: ""}"
+    fun canonical(): String {
+        val base = "$id|$created|$modified|$pinned|$starred|$rating|${order ?: ""}|${rootOrder ?: ""}"
+        return if (epubChapter == 0L && epubStart == 0L) base else "$base|$epubChapter|$epubStart"
+    }
 }
 
 private data class RemoteWindowsDoc(
@@ -83,6 +87,7 @@ private data class RemoteWindowsBundle(
     val manifestFiles: JSONObject,
     val formatBytes: ByteArray?,
     val docsById: Map<String, RemoteWindowsDoc>,
+    val moves: Map<String, String>,
     val indexById: Map<String, String>,
     val skippedCount: Int,
     val empty: Boolean,
@@ -283,7 +288,27 @@ class WindowsSyncManager(
 
         // Plan local documents and their remote paths.
         val allLocalDocs = localBundle.documents
-        val localActive = allLocalDocs.filter { it.deletedAt == null }
+        val localActive = allLocalDocs.filter { it.deletedAt == null }.toMutableList()
+        val movedLocalIds = mutableSetOf<String>()
+        if (downloadEnabled && !replaceRemote && remote.moves.isNotEmpty()) {
+            for ((oldPath, newPath) in remote.moves) {
+                val storedId = state.docs.entries.firstOrNull { it.value.path == oldPath }?.key ?: continue
+                val rd = remote.docsById[storedId] ?: continue
+                if (rd.path != newPath) continue
+                val idx = localActive.indexOfFirst { it.id == storedId }
+                if (idx < 0) continue
+                val doc = localActive[idx]
+                val newFolderId = rd.folderPath.takeIf { it.isNotEmpty() }?.let { rf ->
+                    remoteFolderPathToId[rf] ?: pathToFolderId[rf]
+                }
+                val updated = doc.copy(title = rd.title, folderId = newFolderId)
+                if (updated != doc) {
+                    localActive[idx] = updated
+                    localChanged = true
+                }
+                movedLocalIds.add(storedId)
+            }
+        }
         val managedLocal = localActive.filter { it.kind != DocKind.TABLE && !it.encrypted }
         val skippedLocalCount = localActive.size - managedLocal.size
         val skippedLocalDocIds = (localActive - managedLocal.toSet()).map { it.id }.toSet()
@@ -311,6 +336,7 @@ class WindowsSyncManager(
 
         val finalDocsById = LinkedHashMap<String, DocumentEntity>()
         allLocalDocs.forEach { finalDocsById[it.id] = it }
+        for (doc in localActive) finalDocsById[doc.id] = doc
 
         val uploads = LinkedHashMap<String, PlannedLocalDoc>()
         val deleteRemotePaths = LinkedHashSet<String>()
@@ -325,6 +351,7 @@ class WindowsSyncManager(
             val kind = when (remoteDoc.format) {
                 WindowsDocFormat.EXCALIDRAW -> DocKind.BOARD
                 WindowsDocFormat.MARKDOWN -> DocKind.MARKDOWN
+                WindowsDocFormat.EPUB -> DocKind.EPUB
                 else -> DocKind.DOC
             }
             val sourceFormat = when (remoteDoc.format) {
@@ -332,6 +359,7 @@ class WindowsSyncManager(
                 WindowsDocFormat.MARKDOWN -> "markdown"
                 WindowsDocFormat.EXCALIDRAW -> "excalidraw"
                 WindowsDocFormat.SQLITE -> "sqlite"
+                WindowsDocFormat.EPUB -> "epub"
             }
             val created = remoteDoc.meta.created.takeIf { it > 0 }?.times(1000) ?: existing?.createdAt ?: now
             val modified = remoteDoc.modifiedMs.takeIf { it > 0 } ?: existing?.updatedAt ?: now
@@ -354,10 +382,15 @@ class WindowsSyncManager(
                 encrypted = false,
                 sourceFormat = sourceFormat,
                 sortOrder = (remoteDoc.meta.order ?: remoteDoc.meta.rootOrder ?: existing?.sortOrder?.toLong() ?: 0L).toInt(),
-                excerpt = if (kind == DocKind.BOARD) "" else MarkdownParser.excerpt(remoteDoc.content),
-                wordCount = if (kind == DocKind.BOARD) 0 else MarkdownParser.wordCount(remoteDoc.content),
+                excerpt = if (kind == DocKind.BOARD || kind == DocKind.EPUB) "" else MarkdownParser.excerpt(remoteDoc.content),
+                wordCount = if (kind == DocKind.BOARD || kind == DocKind.EPUB) 0 else MarkdownParser.wordCount(remoteDoc.content),
                 reminderAt = existing?.reminderAt,
+                epubChapter = remoteDoc.meta.epubChapter,
+                epubStart = remoteDoc.meta.epubStart,
             )
+            if (remoteDoc.format == WindowsDocFormat.EPUB && remoteDoc.rawBytes.isNotEmpty()) {
+                runCatching { repository.saveEpubBytes(remoteDoc.id, remoteDoc.rawBytes) }
+            }
             val changed = existing != entity
             finalDocsById[remoteDoc.id] = entity
             finalRemoteDocs[remoteDoc.id] = FinalRemoteDoc(remoteDoc.path, remoteDoc.remoteFp, remoteDoc.folderPath, remoteDoc.remoteSig)
@@ -427,7 +460,9 @@ class WindowsSyncManager(
                             applyRemoteDoc(rd)
                         }
                         SyncAction.BIDIRECTIONAL -> {
-                            when {
+                            if (rd.id in movedLocalIds) {
+                                finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
+                            } else when {
                                 !localChangedSince && !remoteChanged && !pathChanged -> {
                                     finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
                                 }
@@ -450,7 +485,7 @@ class WindowsSyncManager(
                                                 title = "${plan.doc.title}（冲突副本）",
                                                 folderId = plan.doc.folderId,
                                                 parentId = null,
-                                                kind = if (rd.format == WindowsDocFormat.EXCALIDRAW) DocKind.BOARD else DocKind.MARKDOWN,
+                                                kind = if (rd.format == WindowsDocFormat.EXCALIDRAW) DocKind.BOARD else if (rd.format == WindowsDocFormat.EPUB) DocKind.EPUB else DocKind.MARKDOWN,
                                                 content = rd.content,
                                                 icon = rd.icon,
                                                 favorite = false,
@@ -461,6 +496,7 @@ class WindowsSyncManager(
                                                 sourceFormat = when (rd.format) {
                                                     WindowsDocFormat.DOCX_XML -> "docx-xml"
                                                     WindowsDocFormat.EXCALIDRAW -> "excalidraw"
+                                                    WindowsDocFormat.EPUB -> "epub"
                                                     else -> "markdown"
                                                 },
                                                 sortOrder = plan.doc.sortOrder + 1,
@@ -569,6 +605,19 @@ class WindowsSyncManager(
         val remoteIndex = JSONObject(remote.index.toString())
         val manifestFiles = JSONObject(remote.manifestFiles.toString())
         val manifestRoot = remote.manifest?.let { JSONObject(it.toString()) } ?: JSONObject()
+        val manifestMoves = if (replaceRemote) JSONObject() else {
+            remote.manifest?.optJSONObject("moves")?.let { JSONObject(it.toString()) } ?: JSONObject()
+        }
+        fun recordMove(oldPath: String, newPath: String) {
+            if (oldPath.isBlank() || newPath.isBlank() || oldPath == newPath) return
+            val keys = manifestMoves.keys().asSequence().toList()
+            for (key in keys) {
+                if (manifestMoves.optString(key) == newPath) manifestMoves.remove(key)
+            }
+            manifestMoves.remove(newPath)
+            manifestMoves.put(oldPath, newPath)
+            manifestFiles.remove(oldPath)
+        }
         if (replaceRemote) {
             val keys = manifestFiles.keys().asSequence().toList()
             keys.forEach { manifestFiles.remove(it) }
@@ -641,6 +690,7 @@ class WindowsSyncManager(
                     remoteIndex.remove(oldKey)
                     deleteIndexPaths.add(oldKey)
                     deleteRemotePaths.add(oldKey)
+                    recordMove(oldKey, plan.path)
                 }
                 remoteIndex.put(plan.path, indexEntry)
                 remoteFilesChanged = true
@@ -681,11 +731,21 @@ class WindowsSyncManager(
                 plan to serializeUpload(plan, assetCloudPath)
             }
             if (docUploadItems.isNotEmpty()) {
-                uploadInBatches(store, docUploadItems.map { it.first.path to it.second }, "上传文档", onProgress)
+                val toPut = mutableListOf<Pair<PlannedLocalDoc, ByteArray>>()
+                val skippedEpub = mutableListOf<Pair<PlannedLocalDoc, ByteArray>>()
+                for (item in docUploadItems) {
+                    val skip = item.first.format == WindowsDocFormat.EPUB && !replaceRemote &&
+                        manifestObjectMatchesBytes(manifestFiles.optJSONObject(item.first.path), item.second)
+                    if (skip) skippedEpub.add(item) else toPut.add(item)
+                }
+                if (toPut.isNotEmpty()) {
+                    uploadInBatches(store, toPut.map { it.first.path to it.second }, "上传文档", onProgress)
+                    for ((plan, bytes) in toPut) putManifestSig(manifestFiles, plan.path, bytes, plan.doc.updatedAt)
+                }
                 for ((plan, bytes) in docUploadItems) {
-                    putManifestSig(manifestFiles, plan.path, bytes, plan.doc.updatedAt)
                     uploadedDocs++
                     remoteFilesChanged = true
+                    if (manifestMoves.has(plan.path)) manifestMoves.remove(plan.path)
                     val existingMeta = (plan.oldPath?.let { remote.index.optJSONObject(it) } ?: remote.index.optJSONObject(plan.path))
                     val meta = buildUploadMeta(existingMeta, plan.doc, plan.folderPath)
                     val remoteTitle = if (plan.format == WindowsDocFormat.DOCX_XML) plan.doc.title.ifBlank { WindowsFormat.titleFromFileName(plan.path) }
@@ -741,6 +801,14 @@ class WindowsSyncManager(
             manifestRoot.put("version", 1)
             manifestRoot.put("updated", nowSec)
             manifestRoot.put("files", manifestFilesForWrite(manifestFiles))
+            val moveKeys = manifestMoves.keys().asSequence().toList()
+            for (key in moveKeys) {
+                val target = manifestMoves.optString(key)
+                if (manifestFiles.has(key) || target.isBlank() || !manifestFiles.has(target)) {
+                    manifestMoves.remove(key)
+                }
+            }
+            if (manifestMoves.length() > 0) manifestRoot.put("moves", manifestMoves) else manifestRoot.remove("moves")
             val manifestBytes = (manifestRoot.toString(2) + "\n").toByteArray(Charsets.UTF_8)
             store.put(WIN_MANIFEST, manifestBytes)
             remoteFilesChanged = true
@@ -861,6 +929,7 @@ class WindowsSyncManager(
             val kind = when (rd.format) {
                 WindowsDocFormat.EXCALIDRAW -> DocKind.BOARD
                 WindowsDocFormat.MARKDOWN -> DocKind.MARKDOWN
+                WindowsDocFormat.EPUB -> DocKind.EPUB
                 else -> DocKind.DOC
             }
             val entity = DocumentEntity(
@@ -882,11 +951,17 @@ class WindowsSyncManager(
                     WindowsDocFormat.MARKDOWN -> "markdown"
                     WindowsDocFormat.EXCALIDRAW -> "excalidraw"
                     WindowsDocFormat.SQLITE -> "sqlite"
+                    WindowsDocFormat.EPUB -> "epub"
                 },
                 sortOrder = (rd.meta.order ?: rd.meta.rootOrder ?: 0L).toInt(),
-                excerpt = if (kind == DocKind.BOARD) "" else MarkdownParser.excerpt(rd.content),
-                wordCount = if (kind == DocKind.BOARD) 0 else MarkdownParser.wordCount(rd.content),
+                excerpt = if (kind == DocKind.BOARD || kind == DocKind.EPUB) "" else MarkdownParser.excerpt(rd.content),
+                wordCount = if (kind == DocKind.BOARD || kind == DocKind.EPUB) 0 else MarkdownParser.wordCount(rd.content),
+                epubChapter = rd.meta.epubChapter,
+                epubStart = rd.meta.epubStart,
             )
+            if (rd.format == WindowsDocFormat.EPUB && rd.rawBytes.isNotEmpty()) {
+                runCatching { repository.saveEpubBytes(rd.id, rd.rawBytes) }
+            }
             finalDocsById[rd.id] = entity
             finalRemoteDocs[rd.id] = FinalRemoteDoc(rd.path, rd.remoteFp, rd.folderPath, rd.remoteSig)
             downloaded++
@@ -984,6 +1059,11 @@ class WindowsSyncManager(
             runCatching { JSONObject(sanitizeManifestJson(String(bytes, Charsets.UTF_8))) }.getOrNull()
         }
         val manifestFiles = manifest?.optJSONObject("files")?.let { JSONObject(it.toString()) } ?: JSONObject()
+        val manifestMoves = LinkedHashMap<String, String>()
+        manifest?.optJSONObject("moves")?.keys()?.asSequence()?.forEach { oldPath ->
+            val newPath = manifest.optJSONObject("moves")?.optString(oldPath).orEmpty()
+            if (oldPath.isNotBlank() && newPath.isNotBlank() && oldPath != newPath) manifestMoves[oldPath] = newPath
+        }
 
         val indexById = HashMap<String, String>()
         index.keys().asSequence().forEach { key ->
@@ -1086,12 +1166,16 @@ class WindowsSyncManager(
             val normalizedMeta = rawMeta.copy(id = id)
             val preSig = remoteMetadataSig(path, normalizedMeta, manifestObj)
             val stored = state.docs[id]
+            val epubLocalFile = if (format == WindowsDocFormat.EPUB) repository.epubFile(id) else null
+            val epubLocalSame = epubLocalFile != null && epubLocalFile.isFile &&
+                manifestObjectMatchesFile(manifestObj, epubLocalFile)
             val metadataOnly = when (action) {
                 SyncAction.OVERWRITE_REMOTE -> true
                 SyncAction.UPLOAD -> stored == null || (stored.path == path && stored.remoteFp.isNotBlank())
                 SyncAction.BIDIRECTIONAL ->
-                    preSig.isNotBlank() && stored != null && stored.path == path &&
-                        stored.remoteSig == preSig && stored.remoteFp.isNotBlank()
+                    (epubLocalSame && stored != null && stored.path == path) ||
+                        (preSig.isNotBlank() && stored != null && stored.path == path &&
+                            stored.remoteSig == preSig && stored.remoteFp.isNotBlank())
                 else -> false
             }
             docCandidates.add(
@@ -1143,19 +1227,25 @@ class WindowsSyncManager(
             val folderPath = candidate.path.substringBeforeLast('/', "")
             if (candidate.metadataOnly) {
                 val storedFp = stored?.takeIf { it.path == candidate.path }?.remoteFp.orEmpty()
+                val title = WindowsFormat.titleFromFileName(candidate.path)
+                val epubFp = if (candidate.format == WindowsDocFormat.EPUB) {
+                    repository.readEpubBytes(candidate.id)?.let { bytes ->
+                        remoteFingerprint(candidate.path, bytes, candidate.meta, title, "")
+                    }
+                } else null
                 docs.add(
                     RemoteWindowsDoc(
                         id = candidate.id,
                         path = candidate.path,
                         folderPath = folderPath,
                         format = candidate.format,
-                        title = WindowsFormat.titleFromFileName(candidate.path),
+                        title = title,
                         icon = "",
                         content = "",
                         rawBytes = ByteArray(0),
                         meta = candidate.meta,
                         modifiedMs = modifiedMs,
-                        remoteFp = storedFp,
+                        remoteFp = epubFp ?: storedFp,
                         remoteSig = candidate.preSig,
                     ),
                 )
@@ -1183,6 +1273,7 @@ class WindowsSyncManager(
                     WindowsFormat.titleFromFileName(candidate.path), "",
                     WindowsFormat.excalidrawToAndroid(String(bytes, Charsets.UTF_8)),
                 )
+                WindowsDocFormat.EPUB -> Triple(WindowsFormat.titleFromFileName(candidate.path), "", "")
                 WindowsDocFormat.SQLITE -> continue
             }
             val remoteFp = remoteFingerprint(candidate.path, bytes, candidate.meta, parsed.first, parsed.second)
@@ -1234,6 +1325,7 @@ class WindowsSyncManager(
             manifestFiles = manifestFiles,
             formatBytes = formatBytes,
             docsById = docsById,
+            moves = manifestMoves,
             indexById = indexById,
             skippedCount = skippedRemoteTables,
             empty = empty,
@@ -1650,7 +1742,7 @@ class WindowsSyncManager(
                         val bytes = store.get(path)
                         if (bytes != null) map[path] = bytes
                         val done = completed.incrementAndGet()
-                        onProgress("$label $done/${paths.size}")
+                        onProgress("$label $done/${paths.size}（${path.substringAfterLast('/')}）")
                     }
                 }
             }
@@ -1741,9 +1833,10 @@ class WindowsSyncManager(
                         val index = next.getAndIncrement()
                         if (index >= items.size) break
                         val item = items[index]
+                        onProgress("$label ${index + 1}/${items.size}（${item.first.substringAfterLast('/')}）")
                         store.put(item.first, item.second)
                         val done = completed.incrementAndGet()
-                        onProgress("$label $done/${items.size}")
+                        if (done == items.size) onProgress("$label $done/${items.size}")
                     }
                 }
             }
@@ -1804,8 +1897,10 @@ class WindowsSyncManager(
     ): PlannedLocalDoc {
         val existingFormat = existingPath?.let { WindowsFormat.formatOf(it) }
         val format = when {
+            doc.kind == DocKind.EPUB -> WindowsDocFormat.EPUB
             doc.kind == DocKind.BOARD -> WindowsDocFormat.EXCALIDRAW
             existingPath != null && existingFormat == WindowsDocFormat.DOCX_XML -> WindowsDocFormat.DOCX_XML
+            existingPath != null && existingFormat == WindowsDocFormat.EPUB -> WindowsDocFormat.EPUB
             else -> WindowsDocFormat.MARKDOWN
         }
         val existingParent = existingPath?.substringBeforeLast('/', "")
@@ -1828,6 +1923,9 @@ class WindowsSyncManager(
     }
 
     private fun serializeUpload(plan: PlannedLocalDoc, assetCloudPath: (String) -> String): ByteArray {
+        if (plan.format == WindowsDocFormat.EPUB) {
+            return repository.readEpubBytes(plan.doc.id) ?: ByteArray(0)
+        }
         val text = when (plan.format) {
             WindowsDocFormat.DOCX_XML -> WindowsFormat.markdownToDocx(
                 title = plan.doc.title,
@@ -1844,13 +1942,19 @@ class WindowsSyncManager(
                 assetCloudPath = assetCloudPath,
             )
             WindowsDocFormat.EXCALIDRAW -> WindowsFormat.androidToExcalidraw(plan.doc.content) + "\n"
-            WindowsDocFormat.SQLITE -> ""
+            WindowsDocFormat.SQLITE, WindowsDocFormat.EPUB -> ""
         }
         return text.toByteArray(Charsets.UTF_8)
     }
 
     private fun fingerprintLocal(doc: DocumentEntity, remotePath: String, folderPath: String): String {
-        val source = listOf(
+        val epubStamp = if (doc.kind == DocKind.EPUB) {
+            val file = repository.epubFile(doc.id)
+            "${file.length()}:${file.lastModified()}"
+        } else {
+            ""
+        }
+        val baseFields = mutableListOf(
             remotePath,
             folderPath,
             doc.kind,
@@ -1861,7 +1965,13 @@ class WindowsSyncManager(
             doc.favorite.toString(),
             doc.rating.toString(),
             doc.sortOrder.toString(),
-        ).joinToString("\u0001")
+        )
+        if (doc.kind == DocKind.EPUB) {
+            baseFields.add(doc.epubChapter.toString())
+            baseFields.add(doc.epubStart.toString())
+            baseFields.add(epubStamp)
+        }
+        val source = baseFields.joinToString("\u0001")
         return sha256Hex(source)
     }
 
@@ -1873,6 +1983,15 @@ class WindowsSyncManager(
         icon: String,
     ): String {
         return sha256Hex("$path\u0001${sha256Hex(bytes)}\u0001${meta.canonical()}\u0001$title\u0001$icon")
+    }
+
+    private fun manifestObjectMatchesFile(obj: JSONObject?, file: File): Boolean {
+        if (obj == null || !file.isFile) return false
+        val hashRaw = obj.opt("hash")
+        if (hashRaw == null || hashRaw == JSONObject.NULL) return false
+        val size = obj.optLong("size", -1L)
+        if (size >= 0 && size != file.length()) return false
+        return runCatching { WindowsHash.ofFile(file) == hashRaw.toString() }.getOrDefault(false)
     }
 
     private fun parseMeta(obj: JSONObject?, fallbackId: String): WinMeta {
@@ -1887,6 +2006,8 @@ class WindowsSyncManager(
             rating = obj.optInt("rating", 0),
             order = if (obj.has("order")) obj.optLong("order") else null,
             rootOrder = if (obj.has("root_order")) obj.optLong("root_order") else null,
+            epubChapter = obj.optLong("epub_chapter", 0L),
+            epubStart = obj.optLong("epub_start", 0L),
         )
     }
 
@@ -1904,6 +2025,8 @@ class WindowsSyncManager(
             rating = doc.rating.coerceIn(0, 5),
             order = if (folderPath.isEmpty()) null else order,
             rootOrder = if (folderPath.isEmpty()) order else null,
+            epubChapter = if (doc.kind == DocKind.EPUB) doc.epubChapter.coerceAtLeast(0) else 0,
+            epubStart = if (doc.kind == DocKind.EPUB) doc.epubStart.coerceAtLeast(0) else 0,
         )
     }
 
@@ -1922,6 +2045,8 @@ class WindowsSyncManager(
             obj.put("order", meta.order ?: 1L)
             obj.remove("root_order")
         }
+        if (meta.epubChapter > 0) obj.put("epub_chapter", meta.epubChapter) else obj.remove("epub_chapter")
+        if (meta.epubStart > 0) obj.put("epub_start", meta.epubStart) else obj.remove("epub_start")
         return obj
     }
 

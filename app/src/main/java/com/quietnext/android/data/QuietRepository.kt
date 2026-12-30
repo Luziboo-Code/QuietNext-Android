@@ -426,6 +426,63 @@ class QuietRepository(
         documentDao.upsert(current.copy(lastOpenedAt = now()))
     }
 
+    suspend fun updateEpubProgress(id: String, chapter: Long, start: Long) = withContext(Dispatchers.IO) {
+        val current = documentDao.getById(id) ?: return@withContext
+        if (current.kind != DocKind.EPUB) return@withContext
+        if (current.epubChapter == chapter && current.epubStart == start) return@withContext
+        documentDao.upsert(current.copy(epubChapter = chapter, epubStart = start))
+    }
+
+    fun epubFile(id: String): File {
+        if (id.isBlank() || id.contains('/') || id.contains('\\') || id.contains("..")) {
+            throw IllegalArgumentException("非法 EPUB 标识")
+        }
+        paths.epubs.mkdirs()
+        return File(paths.epubs, "$id.epub")
+    }
+
+    fun readEpubBytes(id: String): ByteArray? {
+        val file = epubFile(id)
+        return if (file.isFile) file.readBytes() else null
+    }
+
+    fun saveEpubBytes(id: String, bytes: ByteArray) {
+        val target = epubFile(id)
+        val tmp = File(target.parentFile, ".${target.name}.tmp")
+        tmp.writeBytes(bytes)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    suspend fun importEpubFromUri(uri: Uri): DocumentEntity = withContext(Dispatchers.IO) {
+        val fileName = paths.queryDisplayName(uri) ?: "EPUB.epub"
+        val title = ImportUtils.baseName(fileName).ifBlank { "EPUB" }
+        val doc = createDocument(kind = DocKind.EPUB, folderId = null, parentId = null, title = title, content = "")
+        val target = epubFile(doc.id)
+        val tmp = File(target.parentFile, ".${target.name}.tmp")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            } ?: throw IllegalStateException("无法读取 EPUB 文件")
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            val updated = doc.copy(sourceFormat = "epub")
+            documentDao.upsert(updated)
+            updated
+        } catch (error: Throwable) {
+            runCatching { tmp.delete() }
+            runCatching { target.delete() }
+            runCatching { documentDao.deleteById(doc.id) }
+            throw error
+        }
+    }
+
     suspend fun setFavorite(id: String, favorite: Boolean) = updateDocumentMetadata(id) { it.copy(favorite = favorite) }
     suspend fun setPinned(id: String, pinned: Boolean) = updateDocumentMetadata(id) { it.copy(pinned = pinned) }
     suspend fun setRating(id: String, rating: Int) = updateDocumentMetadata(id) { it.copy(rating = rating.coerceIn(0, 5)) }
@@ -548,6 +605,7 @@ class QuietRepository(
                 documentDao.deleteById(docId)
             }
         }
+        ids.forEach { docId -> runCatching { epubFile(docId).delete() } }
     }
 
     suspend fun emptyTrash() = withContext(Dispatchers.IO) {
@@ -560,6 +618,7 @@ class QuietRepository(
                 documentDao.deleteById(doc.id)
             }
         }
+        trash.forEach { doc -> runCatching { epubFile(doc.id).delete() } }
     }
 
     suspend fun deleteFolder(id: String) = withContext(Dispatchers.IO) {
@@ -1021,12 +1080,21 @@ class QuietRepository(
         val staging = File(paths.root, "assets-staging")
         if (staging.exists()) staging.deleteRecursively()
         staging.mkdirs()
+        val epubStaging = File(paths.root, "epubs-staging")
+        if (epubStaging.exists()) epubStaging.deleteRecursively()
+        epubStaging.mkdirs()
         try {
             for ((name, bytes) in archive.assets) {
                 if (name.contains('/') || name.contains('\\') || name.contains("..")) {
                     throw IllegalArgumentException("备份包含非法资源路径")
                 }
                 File(staging, name).writeBytes(bytes)
+            }
+            for ((name, bytes) in archive.epubs) {
+                if (name.contains('/') || name.contains('\\') || name.contains("..") || !name.endsWith(".epub", ignoreCase = true)) {
+                    throw IllegalArgumentException("备份包含非法 EPUB 路径")
+                }
+                File(epubStaging, name).writeBytes(bytes)
             }
             applyBundleToDatabase(archive.bundle)
             paths.assets.listFiles()?.forEach { it.deleteRecursively() }
@@ -1036,8 +1104,17 @@ class QuietRepository(
                     file.copyTo(target, overwrite = true)
                 }
             }
+            paths.epubs.mkdirs()
+            epubStaging.listFiles()?.forEach { file ->
+                val target = File(paths.epubs, file.name)
+                if (target.exists()) target.delete()
+                if (!file.renameTo(target)) {
+                    file.copyTo(target, overwrite = true)
+                }
+            }
         } finally {
             if (staging.exists()) staging.deleteRecursively()
+            if (epubStaging.exists()) epubStaging.deleteRecursively()
         }
     }
 
@@ -1108,7 +1185,11 @@ class QuietRepository(
             ?.filter { it.isFile && !it.name.endsWith(ASSET_TEMP_SUFFIX) }
             ?.associate { it.name to it.readBytes() }
             .orEmpty()
-        LibraryArchive(loadLibraryBundle(), assets)
+        val epubs = paths.epubs.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".epub", ignoreCase = true) }
+            ?.associate { it.name to it.readBytes() }
+            .orEmpty()
+        LibraryArchive(loadLibraryBundle(), assets, epubs)
     }
 
     fun listAssetFiles(): List<File> =
@@ -1169,7 +1250,24 @@ class QuietRepository(
         val ext = ImportUtils.extensionOf(fileName, mime)
         val titleBase = ImportUtils.baseName(fileName)
 
+        if (ext in setOf("html", "htm", "json") || mime == "application/json") {
+            val raw = runCatching { readUriText(uri, MAX_TEXT_IMPORT_BYTES) }.getOrNull()
+            if (raw != null && BookmarksImport.isBookmarkExport(fileName, raw)) {
+                val entries = BookmarksImport.parse(fileName, raw.toByteArray(Charsets.UTF_8))
+                if (entries.isNotEmpty()) {
+                    return@withContext createDocument(
+                        kind = DocKind.DOC,
+                        title = titleBase.ifBlank { "导入的书签" },
+                        content = BookmarksImport.toMarkdown(entries, titleBase.ifBlank { "导入的书签" }),
+                    )
+                }
+            }
+        }
+
         when {
+            ext == "epub" || mime.contains("epub") -> {
+                return@withContext importEpubFromUri(uri)
+            }
             ext in setOf("md", "markdown", "txt", "html", "htm", "text") || mime.startsWith("text/") -> {
                 val text = readUriText(uri, MAX_TEXT_IMPORT_BYTES)
                 val isHtml = ext == "html" || ext == "htm" || mime.startsWith("text/html")

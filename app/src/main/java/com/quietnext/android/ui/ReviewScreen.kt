@@ -61,6 +61,7 @@ import com.quietnext.android.core.QTextButton
 import com.quietnext.android.core.useQuietColors
 import com.quietnext.android.data.AiConfig
 import com.quietnext.android.data.AiMessage
+import com.quietnext.android.data.AiProviders
 import com.quietnext.android.data.DocumentEntity
 import com.quietnext.android.data.ReviewAi
 import com.quietnext.android.data.ReviewAiDraft
@@ -1087,7 +1088,8 @@ private fun ReviewAiDialog(
                                     error = "请至少选择一篇文档"
                                     return@QTextButton
                                 }
-                                if (settings.aiKey.isBlank()) {
+                                val reviewAiKey = AiProviders.keyFor(settings, settings.aiEndpoint)
+                                if (reviewAiKey.isBlank()) {
                                     error = "请先在设置中配置 AI 接口与密钥"
                                     return@QTextButton
                                 }
@@ -1095,7 +1097,7 @@ private fun ReviewAiDialog(
                                 error = null
                                 scope.launch {
                                     runCatching {
-                                        val config = AiConfig(settings.aiEndpoint, settings.aiModel, settings.aiKey)
+                                        val config = AiConfig(settings.aiEndpoint, settings.aiModel, reviewAiKey)
                                         val content = container.aiClient.chat(
                                             config,
                                             listOf(

@@ -77,6 +77,7 @@ import com.quietnext.android.core.QIconButton
 import com.quietnext.android.core.QTextButton
 import com.quietnext.android.core.useQuietColors
 import com.quietnext.android.data.CalendarEventEntity
+import com.quietnext.android.data.CalendarSearch
 import com.quietnext.android.data.CalendarTransfer
 import com.quietnext.android.data.windowsCalendarToEntity
 import kotlinx.coroutines.launch
@@ -109,6 +110,8 @@ fun CalendarScreen(
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var viewMode by rememberSaveable { mutableStateOf(CalendarViewMode.MONTH) }
     var filter by rememberSaveable { mutableStateOf("all") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var regexSearch by rememberSaveable { mutableStateOf(false) }
     var showNewEditor by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<CalendarEventEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<CalendarEventEntity?>(null) }
@@ -150,15 +153,11 @@ fun CalendarScreen(
         }
     }
 
-    val visibleEvents = remember(events, filter) {
-        events.filter { event ->
-            when (filter) {
-                "open" -> !event.completed
-                "done" -> event.completed
-                else -> true
-            }
-        }
+    val searchResult = remember(events, filter, searchQuery, regexSearch) {
+        CalendarSearch.filter(events, filter, searchQuery, regexSearch)
     }
+    val visibleEvents = searchResult.first
+    val searchError = searchResult.second
     val eventsByDate = remember(visibleEvents) {
         val zone = ZoneId.systemDefault()
         val result = HashMap<LocalDate, MutableList<CalendarEventEntity>>()
@@ -256,6 +255,32 @@ fun CalendarScreen(
                     }
                 },
             )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜索标题、内容、备注（跨月份）") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                ChoiceChip("正则", regexSearch) { regexSearch = !regexSearch }
+                if (searchQuery.isNotBlank()) {
+                    QIconButton(R.drawable.ic_qn_x, "清除搜索", { searchQuery = "" }, modifier = Modifier.size(40.dp))
+                }
+            }
+            if (searchError != null) {
+                Text(
+                    "正则表达式无效：$searchError",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.danger,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -451,7 +476,7 @@ fun CalendarScreen(
 
     if (showBatchDelete) {
         BatchDeleteDialog(
-            events = events,
+            events = visibleEvents,
             onDelete = { ids ->
                 scope.launch {
                     ids.forEach { id -> runCatching { container.repository.deleteEvent(id) } }

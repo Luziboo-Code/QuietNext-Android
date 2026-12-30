@@ -21,7 +21,7 @@ class AppContainer(private val application: Application) {
         application,
         AppDatabase::class.java,
         "quietnext.db",
-    ).addMigrations(AppDatabase.MIGRATION_1_2).build()
+    ).addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3).build()
 
     val paths: AppPaths = AppPaths(application)
     val settingsStore: SettingsStore = SettingsStore(application)

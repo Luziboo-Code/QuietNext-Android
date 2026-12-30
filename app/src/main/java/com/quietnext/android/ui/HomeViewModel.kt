@@ -268,6 +268,20 @@ class HomeViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun batchMoveOrder(ids: Set<String>, up: Boolean) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val active = repository.database.documentDao().getActive()
+                val selected = active.filter { it.id in ids }
+                    .sortedWith(if (up) compareBy<DocumentEntity> { it.sortOrder } else compareByDescending { it.sortOrder })
+                selected.forEach { doc -> repository.moveDocumentOrder(doc.id, up) }
+            }.onSuccess {
+                emitMessage(if (up) "已上移 ${ids.size} 篇文档" else "已下移 ${ids.size} 篇文档")
+            }.onFailure { emitMessage(errorText(it)) }
+        }
+    }
+
     fun randomOpen() {
         viewModelScope.launch {
             val target = repository.randomDocument()

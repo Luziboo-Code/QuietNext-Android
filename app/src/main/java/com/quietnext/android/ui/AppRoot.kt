@@ -32,6 +32,8 @@ object AppRoutes {
     const val DAILY = "daily"
     const val CALENDAR = "calendar"
     const val REVIEW = "review"
+    const val READING = "reading"
+    const val EPUB = "epub/{docId}"
     const val TRASH = "trash"
     const val TEMPLATES = "templates"
     const val SETTINGS = "settings"
@@ -45,6 +47,8 @@ object AppRoutes {
             "document/$safeId?splitId=${android.net.Uri.encode(splitId)}"
         }
     }
+
+    fun epub(docId: String): String = "epub/${android.net.Uri.encode(docId)}"
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -77,6 +81,13 @@ fun QuietNextRoot(
     val startDestination = remember {
         if (container.settingsStore.settings.value.welcomeSeen) AppRoutes.HOME else AppRoutes.WELCOME
     }
+    val openDoc: (com.quietnext.android.data.DocumentEntity) -> Unit = { doc ->
+        if (doc.kind == com.quietnext.android.data.DocKind.EPUB) {
+            navController.navigate(AppRoutes.epub(doc.id))
+        } else {
+            navController.navigate(AppRoutes.document(doc.id))
+        }
+    }
 
     LaunchedEffect(openCalendarRequest) {
         if (openCalendarRequest) {
@@ -105,9 +116,7 @@ fun QuietNextRoot(
                 composable(AppRoutes.HOME) {
                     HomeScreen(
                         container = container,
-                        onOpenDocument = { doc ->
-                            navController.navigate(AppRoutes.document(doc.id))
-                        },
+                        onOpenDocument = { doc -> openDoc(doc) },
                         onNavigate = { route ->
                             navController.navigate(route) { launchSingleTop = true }
                         },
@@ -117,16 +126,16 @@ fun QuietNextRoot(
                     SearchScreen(
                         container = container,
                         onBack = { navController.popBackStack() },
-                        onOpenDocument = { doc ->
-                            navController.navigate(AppRoutes.document(doc.id))
-                        },
+                        onOpenDocument = { doc -> openDoc(doc) },
                     )
                 }
                 composable(AppRoutes.DAILY) {
                     DailyScreen(
                         container = container,
                         onBack = { navController.popBackStack() },
-                        onOpenDocument = { id -> navController.navigate(AppRoutes.document(id)) },
+                        onOpenDocument = { id ->
+                            navController.navigate(AppRoutes.document(id))
+                        },
                     )
                 }
                 composable(AppRoutes.CALENDAR) {
@@ -140,6 +149,25 @@ fun QuietNextRoot(
                     ReviewScreen(
                         container = container,
                         onBack = { navController.popBackStack() },
+                    )
+                }
+                composable(AppRoutes.READING) {
+                    ReadingScreen(
+                        container = container,
+                        onBack = { navController.popBackStack() },
+                        onOpenBook = { id -> navController.navigate(AppRoutes.epub(id)) },
+                    )
+                }
+                composable(
+                    route = AppRoutes.EPUB,
+                    arguments = listOf(navArgument("docId") { type = NavType.StringType }),
+                ) { backStackEntry ->
+                    val docId = backStackEntry.arguments?.getString("docId").orEmpty()
+                    EpubReaderScreen(
+                        container = container,
+                        docId = docId,
+                        onBack = { navController.popBackStack() },
+                        onOpenDocument = { id -> navController.navigate(AppRoutes.document(id)) },
                     )
                 }
                 composable(AppRoutes.TRASH) {

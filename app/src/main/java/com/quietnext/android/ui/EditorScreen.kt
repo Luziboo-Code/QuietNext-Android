@@ -158,6 +158,12 @@ fun DocumentScreen(
             }
         }
         current.encrypted -> EncryptedDocumentPane(container, current, onBack)
+        current.kind == DocKind.EPUB -> EpubReaderScreen(
+            container = container,
+            docId = current.id,
+            onBack = onBack,
+            onOpenDocument = onOpenDocument,
+        )
         current.kind == DocKind.TABLE -> TableEditorScreen(container, current.id, onBack)
         current.kind == DocKind.BOARD -> BoardEditorScreen(container, current.id, onBack)
         else -> {
@@ -1121,6 +1127,24 @@ fun MarkdownEditorScreen(
                 container = container,
                 onInsert = { text ->
                     insertAtCursor(text)
+                },
+                onReplaceCurrent = { text ->
+                    applyEditorField(TextFieldValue(text, TextRange(text.length)))
+                },
+                onReplaceDocument = { id, text ->
+                    val target = documents.firstOrNull { it.id == id }
+                    if (id == doc.id) {
+                        applyEditorField(TextFieldValue(text, TextRange(text.length)))
+                    } else {
+                        scope.launch {
+                            runCatching {
+                                container.repository.saveContent(id, target?.title ?: "未命名文档", text)
+                                vm.saveNow()
+                            }.onFailure {
+                                snackbarHostState.showSnackbar("替换文档失败：${it.message ?: "未知错误"}")
+                            }
+                        }
+                    }
                 },
                 onDismiss = {
                     showAi = false

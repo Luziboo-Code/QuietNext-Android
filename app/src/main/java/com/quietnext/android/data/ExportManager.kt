@@ -22,6 +22,7 @@ enum class ExportFormat(
     HTML("html", "text/html", "网页 (.html)", "HTML (.html)"),
     TEXT("txt", "text/plain", "纯文本 (.txt)", "Plain text (.txt)"),
     PDF("pdf", "application/pdf", "PDF (.pdf)", "PDF (.pdf)"),
+    DOCX("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Word (.docx)", "Word (.docx)"),
     TABLE_CSV("csv", "text/csv", "CSV 表格 (.csv)", "CSV table (.csv)"),
     EXCALIDRAW("excalidraw", "application/json", "Excalidraw 画板 (.excalidraw)", "Excalidraw board (.excalidraw)"),
 }
@@ -30,7 +31,7 @@ class ExportManager(private val context: Context) {
     fun formatsFor(doc: DocumentEntity): List<ExportFormat> = when (doc.kind) {
         DocKind.TABLE -> listOf(ExportFormat.TABLE_CSV)
         DocKind.BOARD -> listOf(ExportFormat.EXCALIDRAW)
-        else -> listOf(ExportFormat.MARKDOWN, ExportFormat.HTML, ExportFormat.TEXT, ExportFormat.PDF)
+        else -> listOf(ExportFormat.MARKDOWN, ExportFormat.HTML, ExportFormat.TEXT, ExportFormat.PDF, ExportFormat.DOCX)
     }
 
     fun exportBytes(doc: DocumentEntity, format: ExportFormat): ByteArray {
@@ -40,6 +41,7 @@ class ExportManager(private val context: Context) {
             ExportFormat.HTML -> MarkdownParser.exportHtml(doc.content, doc.title).toByteArray(Charsets.UTF_8)
             ExportFormat.TEXT -> MarkdownParser.plainText(doc.content).toByteArray(Charsets.UTF_8)
             ExportFormat.PDF -> PdfExporter.export(doc.title, doc.content)
+            ExportFormat.DOCX -> DocxExporter.export(doc)
             ExportFormat.TABLE_CSV -> {
                 val model = TableCodec.decode(doc.content)
                 TableCodec.toCsv(model).toByteArray(Charsets.UTF_8)

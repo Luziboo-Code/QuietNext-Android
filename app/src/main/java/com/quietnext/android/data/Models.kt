@@ -9,6 +9,7 @@ object DocKind {
     const val MARKDOWN = "MARKDOWN"
     const val TABLE = "TABLE"
     const val BOARD = "BOARD"
+    const val EPUB = "EPUB"
 }
 
 @Entity(tableName = "folders", indices = [Index("parentId")])
@@ -49,6 +50,8 @@ data class DocumentEntity(
     val excerpt: String = "",
     val wordCount: Int = 0,
     val reminderAt: Long? = null,
+    val epubChapter: Long = 0L,
+    val epubStart: Long = 0L,
 )
 
 @Entity(tableName = "comments", indices = [Index("documentId")])

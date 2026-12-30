@@ -148,6 +148,7 @@ fun HomeScreen(
     var passwordRequest by remember { mutableStateOf<PasswordRequest?>(null) }
     var passwordError by remember { mutableStateOf<String?>(null) }
     var passwordBusy by remember { mutableStateOf(false) }
+    var showPlugins by remember { mutableStateOf(false) }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importFromUri(uri)
@@ -316,6 +317,7 @@ fun HomeScreen(
                         onRequestBatchMove = { ids -> batchMoveIds = ids },
                         onRequestBatchDelete = { ids -> batchDeleteIds = ids },
                         onShowExportFormat = { exportFormatDoc = it },
+                        onOpenPlugins = { showPlugins = true },
                     )
                 }
             }
@@ -376,6 +378,7 @@ fun HomeScreen(
                     onRequestBatchMove = { ids -> batchMoveIds = ids },
                     onRequestBatchDelete = { ids -> batchDeleteIds = ids },
                     onShowExportFormat = { exportFormatDoc = it },
+                    onOpenPlugins = { showPlugins = true },
                 )
             }
         }
@@ -693,11 +696,25 @@ fun HomeScreen(
             )
         }
 
+        fun rememberMoveTarget(option: MoveOption) {
+            val target = com.quietnext.android.data.MoveTarget(option.folderId, option.parentDocumentId, option.label)
+            container.settingsStore.update { current ->
+                val rest = current.moveRecent.filterNot {
+                    it.folderId == target.folderId && it.parentDocumentId == target.parentDocumentId
+                }
+                current.copy(moveRecent = (listOf(target) + rest).take(8))
+            }
+        }
+
         moveDocTarget?.let { doc ->
             MoveTargetDialog(
                 title = "移动「${doc.title.ifBlank { "未命名文档" }}」",
                 options = buildMoveOptions(folders, documents, excludeDocumentId = doc.id),
-                onSelect = { option -> vm.moveDocument(doc.id, option.folderId, option.parentDocumentId) },
+                recent = settings.moveRecent,
+                onSelect = { option ->
+                    rememberMoveTarget(option)
+                    vm.moveDocument(doc.id, option.folderId, option.parentDocumentId)
+                },
                 onDismiss = { moveDocTarget = null },
             )
         }
@@ -706,7 +723,11 @@ fun HomeScreen(
             MoveTargetDialog(
                 title = "移动文件夹「${folder.name}」",
                 options = buildMoveOptions(folders, documents, excludeFolderId = folder.id),
-                onSelect = { option -> vm.moveFolder(folder.id, option.folderId) },
+                recent = settings.moveRecent,
+                onSelect = { option ->
+                    rememberMoveTarget(option)
+                    vm.moveFolder(folder.id, option.folderId)
+                },
                 onDismiss = { moveFolderTarget = null },
             )
         }
@@ -745,12 +766,27 @@ fun HomeScreen(
             MoveTargetDialog(
                 title = "移动 ${ids.size} 篇文档",
                 options = buildMoveOptions(folders, documents),
-                onSelect = { option -> vm.batchMove(ids, option.folderId) },
+                recent = settings.moveRecent,
+                onSelect = { option ->
+                    rememberMoveTarget(option)
+                    vm.batchMove(ids, option.folderId)
+                },
                 onDismiss = { batchMoveIds = null },
             )
         }
 
-        batchDeleteIds?.let { ids ->
+        if (showPlugins) {
+        PluginsDialog(
+            container = container,
+            onDismiss = { showPlugins = false },
+            onOpenDocument = { doc ->
+                showPlugins = false
+                onOpenDocument(doc)
+            },
+        )
+    }
+
+    batchDeleteIds?.let { ids ->
             ConfirmDialog(
                 title = "批量移入回收站",
                 message = "将选中的 ${ids.size} 篇文档移入回收站？",
@@ -975,6 +1011,14 @@ private fun HomeSidebar(
             onClick = {
                 onCloseDrawer()
                 onNavigate("review")
+            },
+        )
+        SidebarNavRow(
+            icon = R.drawable.ic_qn_library_stack,
+            label = "阅读",
+            onClick = {
+                onCloseDrawer()
+                onNavigate("reading")
             },
         )
         SidebarNavRow(
@@ -1307,7 +1351,7 @@ private fun SidebarNavRow(
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        QIcon(icon, contentDescription = null, tint = if (selected) colors.primary else colors.text, modifier = Modifier.size(21.dp))
+        QIcon(icon, contentDescription = null, tint = colors.primary, modifier = Modifier.size(21.dp))
         Spacer(Modifier.width(12.dp))
         Text(
             text = label,
@@ -1350,6 +1394,7 @@ private fun HomeMain(
     onRequestBatchMove: (Set<String>) -> Unit,
     onRequestBatchDelete: (Set<String>) -> Unit,
     onShowExportFormat: (DocumentEntity) -> Unit,
+    onOpenPlugins: () -> Unit,
 ) {
     val colors = useQuietColors()
     val context = LocalContext.current
@@ -1361,23 +1406,28 @@ private fun HomeMain(
     val path = folderPath(folders, currentFolderId)
     val visibleFolders: List<FolderEntity>
     val baseDocs: List<DocumentEntity>
+    val nonBooks = documents.filter { it.kind != DocKind.EPUB }
     when (vm.selectedTab) {
+        "books" -> {
+            visibleFolders = emptyList()
+            baseDocs = documents.filter { it.kind == DocKind.EPUB }
+        }
         "recent" -> {
             visibleFolders = emptyList()
-            baseDocs = documents.filter { it.lastOpenedAt > 0L }
+            baseDocs = nonBooks.filter { it.lastOpenedAt > 0L }
         }
         "favorite" -> {
             visibleFolders = emptyList()
-            baseDocs = documents.filter { it.favorite }
+            baseDocs = nonBooks.filter { it.favorite }
         }
         "rating" -> {
             visibleFolders = emptyList()
-            baseDocs = documents.filter { it.rating >= vm.minRating }
+            baseDocs = nonBooks.filter { it.rating >= vm.minRating }
         }
         else -> {
             visibleFolders = folders.filter { it.parentId == currentFolderId }
                 .sortedWith(compareBy<FolderEntity> { it.sortOrder }.thenBy { it.name.lowercase() })
-            baseDocs = documents.filter { it.folderId == currentFolderId && it.parentId == null }
+            baseDocs = nonBooks.filter { it.folderId == currentFolderId && it.parentId == null }
         }
     }
     val sortedDocs = remember(baseDocs, vm.sortMode, vm.selectedTab, vm.minRating) {
@@ -1402,6 +1452,7 @@ private fun HomeMain(
         vm.selectedTab == "documents" -> currentFolder?.name ?: "主页"
         vm.selectedTab == "recent" -> "最近阅读"
         vm.selectedTab == "favorite" -> "收藏"
+        vm.selectedTab == "books" -> "我的图书"
         else -> "评分"
     }
 
@@ -1455,6 +1506,7 @@ private fun HomeMain(
                             QIconButton(R.drawable.ic_qn_search, "搜索", onClick = { onNavigate("search") })
                         }
                     }
+                    QIconButton(R.drawable.ic_qn_plugins, "插件", onClick = onOpenPlugins)
                     Box {
                         QIconButton(R.drawable.ic_qn_plus, "新建", onClick = { createMenuOpen = true })
                         DropdownMenu(expanded = createMenuOpen, onDismissRequest = { createMenuOpen = false }) {
@@ -1486,6 +1538,10 @@ private fun HomeMain(
                                 createMenuOpen = false
                                 onImport()
                             }
+                            CreateMenuItem(icon = R.drawable.ic_qn_globe, label = "导入浏览器书签") {
+                                createMenuOpen = false
+                                onImport()
+                            }
                         }
                     }
                 }
@@ -1512,6 +1568,7 @@ private fun HomeMain(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 HomeTabPill("我的文档", vm.selectedTab == "documents") { vm.selectTab("documents") }
+                HomeTabPill("我的图书", vm.selectedTab == "books") { vm.selectTab("books") }
                 HomeTabPill("最近阅读", vm.selectedTab == "recent") { vm.selectTab("recent") }
                 HomeTabPill("收藏", vm.selectedTab == "favorite") { vm.selectTab("favorite") }
                 HomeTabPill("评分", vm.selectedTab == "rating") { vm.selectTab("rating") }
@@ -1600,6 +1657,7 @@ private fun HomeMain(
                     "recent" -> "还没有最近阅读" to "打开过的文档会出现在这里。"
                     "favorite" -> "还没有收藏" to "点击文档菜单中的收藏，把常用内容放到这里。"
                     "rating" -> "没有符合条件的文档" to "给文档评分后，可以按星级筛选。"
+                    "books" -> "书架还是空的" to "添加 EPUB 图书后，它会保存在文档库的「阅读」中并随库同步。"
                     else -> "这个位置还没有内容" to "点击右上角的 + 新建文档、多维表格、画板，或导入文件。"
                 }
                 Column(
@@ -1620,6 +1678,27 @@ private fun HomeMain(
                     if (vm.selectedTab == "documents") {
                         Spacer(Modifier.height(16.dp))
                         QTextButton("新建文档", onClick = { onCreateQuick(DocKind.DOC, currentFolderId) }, primary = true, icon = R.drawable.ic_qn_plus)
+                    } else if (vm.selectedTab == "books") {
+                        Spacer(Modifier.height(16.dp))
+                        QTextButton("添加图书", onClick = onImport, primary = true, icon = R.drawable.ic_qn_plus)
+                    }
+                }
+            } else if (vm.selectedTab == "books") {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 150.dp),
+                    modifier = contentModifier,
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    gridItems(sortedDocs, key = { "book:${it.id}" }) { book ->
+                        ReadingBookTile(
+                            book = book,
+                            nowMs = System.currentTimeMillis(),
+                            onOpen = { onRequestOpenDoc(book) },
+                            onRename = { onShowDocSheet(book) },
+                            onDelete = { onShowDocSheet(book) },
+                        )
                     }
                 }
             } else if (vm.viewMode == "grid") {
@@ -1694,6 +1773,12 @@ private fun HomeMain(
                         }
                         BatchActionButton(R.drawable.ic_qne_move, "移动", enabled = vm.selectedIds.isNotEmpty()) {
                             onRequestBatchMove(vm.selectedIds)
+                        }
+                        BatchActionButton(R.drawable.ic_qn_sort_up, "上移", enabled = vm.selectedIds.isNotEmpty()) {
+                            vm.batchMoveOrder(vm.selectedIds, true)
+                        }
+                        BatchActionButton(R.drawable.ic_qn_sort_down, "下移", enabled = vm.selectedIds.isNotEmpty()) {
+                            vm.batchMoveOrder(vm.selectedIds, false)
                         }
                         BatchActionButton(R.drawable.ic_qn_bin, "删除", enabled = vm.selectedIds.isNotEmpty(), danger = true) {
                             onRequestBatchDelete(vm.selectedIds)

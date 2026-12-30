@@ -10,6 +10,7 @@ import java.util.UUID
 class AppPaths(private val context: Context) {
     val root: File = File(context.filesDir, "QuietNext").apply { mkdirs() }
     val assets: File = File(root, "assets").apply { mkdirs() }
+    val epubs: File = File(root, "epubs").apply { mkdirs() }
     val backups: File = File(root, "backups").apply { mkdirs() }
     val skills: File = File(root, "skills").apply { mkdirs() }
     val themes: File = File(root, "themes").apply { mkdirs() }

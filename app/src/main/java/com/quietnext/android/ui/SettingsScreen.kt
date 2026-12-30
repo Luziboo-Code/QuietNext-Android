@@ -38,6 +38,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -72,6 +74,8 @@ import com.quietnext.android.core.QIconButton
 import com.quietnext.android.core.QTextButton
 import com.quietnext.android.core.useQuietColors
 import com.quietnext.android.data.AiConfig
+import com.quietnext.android.data.AiProfile
+import com.quietnext.android.data.AiProviders
 import com.quietnext.android.data.AppSettings
 import com.quietnext.android.data.DocumentEntity
 import com.quietnext.android.data.DuplicateGroup
@@ -126,10 +130,18 @@ fun SettingsScreen(
     var aiEndpoint by remember { mutableStateOf(settings.aiEndpoint) }
     var aiModel by remember { mutableStateOf(settings.aiModel) }
     var aiKey by remember { mutableStateOf(settings.aiKey) }
+    var aiProvider by remember { mutableStateOf(settings.aiProvider.ifBlank { AiProviders.idForBase(settings.aiEndpoint, settings.aiProfiles) }) }
     var aiTesting by remember { mutableStateOf(false) }
     var aiMessage by remember { mutableStateOf<String?>(null) }
     var aiMessageError by remember { mutableStateOf(false) }
+    var showAiMenu by remember { mutableStateOf(false) }
+    var showProfileDialog by remember { mutableStateOf(false) }
+    var profileName by remember { mutableStateOf("") }
+    var profileBase by remember { mutableStateOf("") }
+    var profileModel by remember { mutableStateOf("") }
     var skills by remember { mutableStateOf(repository.skillNames()) }
+    val providers = remember(settings.aiProfiles) { AiProviders.all(settings.aiProfiles) }
+    val selectedProvider = providers.firstOrNull { it.id == aiProvider } ?: providers.last()
 
     var syncProvider by remember { mutableStateOf(settings.syncProvider) }
     var syncUrl by remember { mutableStateOf(settings.syncUrl) }
@@ -229,15 +241,82 @@ fun SettingsScreen(
         }
     }
 
-    fun saveAiConfig() {
+    fun selectAiProvider(id: String) {
+        val provider = providers.firstOrNull { it.id == id } ?: return
+        aiProvider = id
+        if (provider.base.isNotBlank()) {
+            aiEndpoint = provider.base
+            aiModel = provider.models.firstOrNull() ?: aiModel
+            aiKey = AiProviders.keyFor(settings, provider.base)
+        } else {
+            aiKey = AiProviders.keyFor(settings, aiEndpoint)
+        }
         settingsStore.update { current ->
             current.copy(
+                aiProvider = id,
                 aiEndpoint = aiEndpoint.trim(),
                 aiModel = aiModel.trim(),
                 aiKey = aiKey.trim(),
             )
         }
+        aiMessage = null
+    }
+
+    fun saveAiConfig() {
+        settingsStore.update { current ->
+            val base = AiProviders.normalizeBase(aiEndpoint)
+            current.copy(
+                aiProvider = aiProvider.ifBlank { AiProviders.idForBase(base, current.aiProfiles) },
+                aiEndpoint = aiEndpoint.trim(),
+                aiModel = aiModel.trim(),
+                aiKey = aiKey.trim(),
+                aiKeys = if (base.isNotEmpty()) current.aiKeys + (base to aiKey.trim()) else current.aiKeys,
+            )
+        }
         scope.launch { snackbar.showSnackbar("已保存 AI 配置") }
+    }
+
+    fun deleteSelectedProfile() {
+        if (!aiProvider.startsWith(AiProviders.USER_PREFIX)) return
+        settingsStore.update { current ->
+            current.copy(
+                aiProfiles = current.aiProfiles.filterNot { it.id == aiProvider },
+                aiProvider = AiProviders.CUSTOM,
+            )
+        }
+        aiProvider = AiProviders.CUSTOM
+        scope.launch { snackbar.showSnackbar("已删除该配置（密钥仍保留在本机）") }
+    }
+
+    fun saveNewProfile() {
+        val name = profileName.trim()
+        val base = AiProviders.normalizeBase(profileBase)
+        val model = profileModel.trim()
+        if (name.isEmpty() || base.isEmpty()) {
+            aiMessageError = true
+            aiMessage = "请填写配置名称与接口地址"
+            showProfileDialog = false
+            return
+        }
+        val id = AiProviders.USER_PREFIX + java.util.UUID.randomUUID().toString()
+        val profile = AiProfile(id, name, base, model)
+        val storedKey = AiProviders.keyFor(settings, base).ifBlank { aiKey.trim() }
+        aiProvider = id
+        aiEndpoint = base
+        aiModel = model
+        aiKey = storedKey
+        settingsStore.update { current ->
+            current.copy(
+                aiProfiles = current.aiProfiles.filterNot { it.id == id } + profile,
+                aiProvider = id,
+                aiEndpoint = base,
+                aiModel = model,
+                aiKey = storedKey,
+                aiKeys = if (storedKey.isNotEmpty()) current.aiKeys + (base to storedKey) else current.aiKeys,
+            )
+        }
+        showProfileDialog = false
+        scope.launch { snackbar.showSnackbar("已保存配置「$name」") }
     }
 
     fun testAiConnection() {
@@ -527,10 +606,49 @@ fun SettingsScreen(
                 item(key = "ai") {
                     SettingsSection("AI 配置") {
                         Text(
-                            "使用 OpenAI 兼容的 Chat Completions 接口。密钥只保存在本机，并通过 Android Keystore 加密；只有点击测试或发送时才会访问网络。",
+                            "使用 OpenAI 兼容的 Chat Completions 接口。可挑选服务商预设或保存自定义配置；密钥按接口分别保存在本机并通过 Android Keystore 加密，只有点击测试或发送时才会访问网络。",
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                             color = colors.secondaryText,
                         )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                OutlinedTextField(
+                                    value = selectedProvider.name,
+                                    onValueChange = { },
+                                    readOnly = true,
+                                    label = { Text("服务商 / 配置") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                Box(
+                                    modifier = Modifier.matchParentSize().clickable { showAiMenu = true },
+                                )
+                                DropdownMenu(expanded = showAiMenu, onDismissRequest = { showAiMenu = false }) {
+                                    providers.forEach { provider ->
+                                        DropdownMenuItem(
+                                            text = { Text(provider.name) },
+                                            onClick = {
+                                                showAiMenu = false
+                                                selectAiProvider(provider.id)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            QTextButton(
+                                text = "新建配置…",
+                                onClick = {
+                                    profileName = ""
+                                    profileBase = aiEndpoint
+                                    profileModel = aiModel
+                                    showProfileDialog = true
+                                },
+                            )
+                            if (aiProvider.startsWith(AiProviders.USER_PREFIX)) {
+                                QTextButton(text = "删除配置", onClick = { deleteSelectedProfile() }, danger = true)
+                            }
+                        }
                         OutlinedTextField(
                             value = aiEndpoint,
                             onValueChange = { aiEndpoint = it },
@@ -869,6 +987,14 @@ fun SettingsScreen(
                         )
                     }
                 }
+                item(key = "plugins") {
+                    SettingsSection("插件") {
+                        PluginsPanel(
+                            container = container,
+                            onMessage = { message -> scope.launch { snackbar.showSnackbar(message) } },
+                        )
+                    }
+                }
                 item(key = "about") {
                     SettingsSection("关于") {
                         InfoRow("应用", "QuietNext Android")
@@ -1050,6 +1176,25 @@ fun SettingsScreen(
                 launchSync(action)
             },
             onDismiss = { confirmSyncAction = null },
+        )
+    }
+    if (showProfileDialog) {
+        AlertDialog(
+            onDismissRequest = { showProfileDialog = false },
+            title = { Text("新建 AI 配置", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("配置名称", style = androidx.compose.material3.MaterialTheme.typography.labelMedium, color = colors.secondaryText)
+                    OutlinedTextField(value = profileName, onValueChange = { profileName = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp))
+                    Text("接口地址（OpenAI 兼容）", style = androidx.compose.material3.MaterialTheme.typography.labelMedium, color = colors.secondaryText)
+                    OutlinedTextField(value = profileBase, onValueChange = { profileBase = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp))
+                    Text("模型名称", style = androidx.compose.material3.MaterialTheme.typography.labelMedium, color = colors.secondaryText)
+                    OutlinedTextField(value = profileModel, onValueChange = { profileModel = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp))
+                    Text("保存后会自动选中并填入上方配置；密钥会使用该接口在本机保存的密钥。", style = androidx.compose.material3.MaterialTheme.typography.bodySmall, color = colors.secondaryText)
+                }
+            },
+            confirmButton = { TextButton(onClick = { saveNewProfile() }) { Text("保存配置", color = colors.primary) } },
+            dismissButton = { TextButton(onClick = { showProfileDialog = false }) { Text("取消") } },
         )
     }
 }
