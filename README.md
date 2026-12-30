@@ -3,7 +3,7 @@
 本地优先、离线可用的 Android 多维笔记与知识库，参照 QuietNext Windows 版的功能与视觉设计实现。
 
 - **应用 ID**：`com.quietnext.android`
-- **版本**：1.3.0
+- **版本**：1.3.1
 - **最低系统**：Android 8.0（API 26）；`compileSdk/targetSdk = 35`
 - **技术栈**：Kotlin、Jetpack Compose、Material 3、Room、Navigation Compose、Coil
 
@@ -16,8 +16,8 @@
 - **日历与每日**：与桌面版共用的 `.quiet/calendar.json` 双向同步（按事件合并）；月/周/日视图、全部/未完成/已完成筛选、搜索与正则搜索、活动内容/备注/全天/结束时间/颜色/提醒、活动创建/编辑/完成/删除、批量删除、日期时间选择、提醒偏移、到期系统通知、CSV/日期文本/JSON 导入与 CSV 导出；每日一句/每日一篇；随机打开。
 - **插件**：设置 › 插件与主页「插件」弹窗；内置「B 站视频字幕」插件（可开关、粘贴视频链接/短链/BV/av、保存 SESSDATA Cookie 到本机加密存储、WBI 签名读取视频与分P 字幕并生成 Markdown 文档）。
 - **导入/导出**：文档导入、EPUB 导入、CSV 表格、Excalidraw、TXT/HTML/Markdown、`.qnbackup` 备份恢复；浏览器书签 HTML（Netscape，Chrome/Edge/Firefox/Safari 等）与 JSON 导出导入为书签笔记，识别哔哩哔哩/YouTube/抖音/TikTok/Vimeo/优酷/爱奇艺/腾讯视频/西瓜/快手/芒果TV/AcFun/Twitch/Netflix/斗鱼/虎牙/微博/小红书/好看/搜狐等视频站并清理标题后缀；文档导出新增 Word（`.docx`）。
-- **组织**：多级真实文件夹、文档/文件夹移动与排序（单篇移动对话框显示最近目标）；批量管理支持批量收藏、批量移动、批量上移/下移、批量移入回收站；收藏/评分/最近阅读、全文搜索、重复文档检查、回收站。
-- **安全与同步**：AES-256-GCM 文档/文件夹加密；Android Keystore 保护设置密钥；`.qnbackup` 本地备份恢复（含 EPUB）；WebDAV / S3（SigV4，path-style 与 AWS 虚拟主机风格）**Windows 兼容逐文件同步**，直接读写桌面版云端目录（`.xml` DocxXML / `.md` / `.excalidraw` / `.epub`、`.assets`、`.quiet/index.json`、`.quiet/calendar.json`、`.quiet/review.json`、`.quiet/exams.json`、`.quietnext-sync/manifest.json`）；支持自建 `http://` / `https://` 端点（公网建议 HTTPS）；支持返回主页/切到后台继续同步与应用级自动同步；同步显示分步进度与当前文件名；使用与桌面版一致的 SipHash-1-3（Rust `DefaultHasher`）文件哈希并保留无符号 64 位 manifest hash；云端清单/附件/文档读取与上传 6 路并发、复用 HTTP 长连接，按 manifest 与本地状态增量同步（未变化文档/附件不重复传输，本地附件与 manifest 哈希一致时跳过下载且不读入内存，附件直接流式写入磁盘并支持 HTTP Range 断点续传，跳过 Windows 端 `.assets/thumbs/` 预览缩略图缓存；文档先同步写入本地（可立即阅读），附件随后下载并显示实时速度与剩余时间）；同步传播文件移动/重命名（manifest `moves` 记录旧路径→新路径，Android 本地改名会写入 `moves` 并删除旧云文件，另一端的移动会把本机对应文件/书改名到新路径）；EPUB 阅读进度只更新 `.quiet/index.json` 的 `epub_chapter` / `epub_start`，文件内容未变时不重传整本书；OpenAI 兼容 AI 助手与 SKILL.md 技能。
+- **组织**：多级真实文件夹、文档/文件夹移动与排序（单篇移动对话框显示最近目标）；批量管理支持批量收藏、批量移动、批量上移/下移、批量移入回收站；侧栏「我的文档」只展示普通文档与文件夹，EPUB 图书仅在「阅读」/主页「我的图书」中显示；收藏/评分/最近阅读、全文搜索、重复文档检查（可选择剔除新文件保留最早或剔除旧文件保留最新）、回收站。
+- **安全与同步**：AES-256-GCM 文档/文件夹加密；Android Keystore 保护设置密钥；`.qnbackup` 本地备份恢复（含 EPUB）；WebDAV / S3（SigV4，path-style 与 AWS 虚拟主机风格）**Windows 兼容逐文件同步**，直接读写桌面版云端目录（`.xml` DocxXML / `.md` / `.excalidraw` / `.epub`、`.assets`、`.quiet/index.json`、`.quiet/calendar.json`、`.quiet/review.json`、`.quiet/exams.json`、`.quietnext-sync/manifest.json`）；支持自建 `http://` / `https://` 端点（公网建议 HTTPS）；支持返回主页/切到后台继续同步与应用级自动同步；同步显示分步进度与当前文件名；使用与桌面版一致的 SipHash-1-3（Rust `DefaultHasher`）文件哈希并保留无符号 64 位 manifest hash；云端清单/附件/文档读取与上传 6 路并发、复用 HTTP 长连接，按 manifest 与本地状态增量同步（未变化文档/附件不重复传输，本地附件与 manifest 哈希一致时跳过下载且不读入内存，附件直接流式写入磁盘并支持 HTTP Range 断点续传，跳过 Windows 端 `.assets/thumbs/` 预览缩略图缓存；文档先同步写入本地（可立即阅读），附件随后下载并显示实时速度与剩余时间）；同步传播文件移动/重命名（manifest `moves` 记录旧路径→新路径，Android 本地改名会写入 `moves` 并删除旧云文件，另一端的移动会把本机对应文件/书改名到新路径）；EPUB 阅读进度只更新 `.quiet/index.json` 的 `epub_chapter` / `epub_start`，文件内容未变时不重传整本书；主页顶栏「每日」按钮位于插件（扩展）按钮旁；重复文档检查提供剔除新文件（保留最早）/剔除旧文件（保留最新）选项；OpenAI 兼容 AI 助手与 SKILL.md 技能。
 - **适配**：竖屏/横屏、手机/平板宽度自适应；48dp 触控目标；浅色/深色/跟随系统；4 套文档主题、侧栏颜色、图标色开关与字号调节；主导航图标统一主色。
 - **图标与品牌**：启动图标与欢迎页/侧栏品牌标识使用 Windows 当前版 `app-icon.png`；界面导航、编辑器工具栏与画板工具栏均使用 Windows 当前版图标资产转换的 VectorDrawable（`scripts/convert_windows_icons.py`，300 个图标），不再使用 Material 图标或旧版图标。
 
@@ -49,7 +49,7 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 
 - Debug：`app/build/outputs/apk/debug/app-debug.apk`
 - Release：`app/build/outputs/apk/release/app-release.apk`
-- 已复制发布包：`dist/QuietNext-Android-1.3.0-release.apk`
+- 已复制发布包：`dist/QuietNext-Android-1.3.1-release.apk`
 
 Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `quietnext`），凭据保存在 `keystore.properties`；两者均不会提交到 Git，请妥善保存，后续更新必须使用同一密钥签名。
 
@@ -57,11 +57,11 @@ Release 签名使用本地生成的 `keystore/quietnext-release.jks`（别名 `q
 
 ```powershell
 adb devices -l
-adb install -r 'dist\QuietNext-Android-1.3.0-release.apk'
+adb install -r 'dist\QuietNext-Android-1.3.1-release.apk'
 adb shell am start -n com.quietnext.android/com.quietnext.android.MainActivity
 ```
 
-已在 MuMu Android 15 模拟器（Android 15、900×1600、320dpi）完成竖屏/横屏与核心页面回归；1.3.0 验证了 EPUB 云端拉取、阅读器目录跳转与进度同步、EPUB 重命名/移动同步（manifest `moves`）、主页「我的图书」与插件面板。
+已在 MuMu Android 15 模拟器（Android 15、900×1600、320dpi）完成竖屏/横屏与核心页面回归；1.3.0 验证了 EPUB 云端拉取、阅读器目录跳转与进度同步、EPUB 重命名/移动同步（manifest `moves`）、主页「我的图书」与插件面板；1.3.1 验证了侧栏「我的文档」不显示 EPUB、主页顶栏「每日」位于扩展按钮旁、重复文档对话框的剔除新/旧文件选择及数据库结果。
 
 ## 数据与隐私
 

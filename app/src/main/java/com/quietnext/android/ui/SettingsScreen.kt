@@ -79,6 +79,7 @@ import com.quietnext.android.data.AiProviders
 import com.quietnext.android.data.AppSettings
 import com.quietnext.android.data.DocumentEntity
 import com.quietnext.android.data.DuplicateGroup
+import com.quietnext.android.data.DuplicateKeep
 import com.quietnext.android.data.FolderEntity
 import com.quietnext.android.data.RemoteBackupMissingException
 import com.quietnext.android.data.SyncAction
@@ -121,6 +122,7 @@ fun SettingsScreen(
     var showAddQuote by remember { mutableStateOf(false) }
     var showRandomDialog by remember { mutableStateOf(false) }
     var duplicates by remember { mutableStateOf<List<DuplicateGroup>?>(null) }
+    var duplicateKeep by remember { mutableStateOf(DuplicateKeep.OLDEST) }
     var restoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var restoreBusy by remember { mutableStateOf(false) }
     var confirmSyncAction by remember { mutableStateOf<SyncAction?>(null) }
@@ -502,8 +504,9 @@ fun SettingsScreen(
                                             if (groups.isEmpty()) {
                                                 snackbar.showSnackbar("没有发现标题与正文完全相同的重复文档")
                                             } else {
-                                                duplicates = groups
-                                            }
+                                                        duplicateKeep = DuplicateKeep.OLDEST
+                                                        duplicates = groups
+                                                    }
                                         }
                                         .onFailure { snackbar.showSnackbar("检查失败：${it.message ?: "未知错误"}") }
                                 }
@@ -1088,9 +1091,28 @@ fun SettingsScreen(
             text = {
                 Column {
                     Text(
-                        "发现 ${groups.size} 组标题与正文完全相同的文档。每组会保留最早创建的一篇，其余移入回收站（可从回收站恢复）。",
+                        "发现 ${groups.size} 组标题与正文完全相同的文档。请选择剔除新文件还是剔除旧文件；被剔除的文档会移入回收站（可从回收站恢复）。",
                         style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                         color = colors.secondaryText,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ChoiceChip("剔除新文件", duplicateKeep == DuplicateKeep.OLDEST) {
+                            duplicateKeep = DuplicateKeep.OLDEST
+                        }
+                        ChoiceChip("剔除旧文件", duplicateKeep == DuplicateKeep.NEWEST) {
+                            duplicateKeep = DuplicateKeep.NEWEST
+                        }
+                    }
+                    Text(
+                        if (duplicateKeep == DuplicateKeep.OLDEST) {
+                            "保留每组最早创建的一篇，剔除其余较新的重复文件。"
+                        } else {
+                            "保留每组最新创建的一篇，剔除其余较旧的重复文件。"
+                        },
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        color = colors.primary,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                     Spacer(Modifier.height(8.dp))
                     LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
@@ -1104,7 +1126,7 @@ fun SettingsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "共 ${group.docs.size} 篇 · 保留最早创建的一篇，${group.docs.size - 1} 篇移入回收站",
+                                    "共 ${group.docs.size} 篇 · 保留${if (duplicateKeep == DuplicateKeep.OLDEST) "最早" else "最新"}创建的一篇，${group.docs.size - 1} 篇移入回收站",
                                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                                     color = colors.secondaryText,
                                 )
@@ -1115,16 +1137,28 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val count = groups.sumOf { it.docs.size - 1 }
+                    val keep = duplicateKeep
                     duplicates = null
                     scope.launch {
-                        runCatching { repository.resolveDuplicates() }
+                        runCatching { repository.resolveDuplicates(keep) }
                             .onSuccess { moved ->
-                                snackbar.showSnackbar("已保留每组最早的一篇，并将 $moved 篇重复文档移入回收站")
+                                snackbar.showSnackbar(
+                                    if (keep == DuplicateKeep.OLDEST) {
+                                        "已剔除新文件，保留每组最早的一篇，并将 $moved 篇重复文档移入回收站"
+                                    } else {
+                                        "已剔除旧文件，保留每组最新的一篇，并将 $moved 篇重复文档移入回收站"
+                                    },
+                                )
                             }
                             .onFailure { snackbar.showSnackbar("处理失败：${it.message ?: "未知错误"}") }
                     }
-                }) { Text("保留最早，移入回收站", color = colors.primary, fontWeight = FontWeight.SemiBold) }
+                }) {
+                    Text(
+                        if (duplicateKeep == DuplicateKeep.OLDEST) "剔除新文件，移入回收站" else "剔除旧文件，移入回收站",
+                        color = colors.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             },
             dismissButton = {
                 TextButton(onClick = { duplicates = null }) { Text("取消", color = colors.secondaryText) }

@@ -318,6 +318,7 @@ fun HomeScreen(
                         onRequestBatchDelete = { ids -> batchDeleteIds = ids },
                         onShowExportFormat = { exportFormatDoc = it },
                         onOpenPlugins = { showPlugins = true },
+                        onOpenDaily = { onNavigate("daily") },
                     )
                 }
             }
@@ -379,6 +380,7 @@ fun HomeScreen(
                     onRequestBatchDelete = { ids -> batchDeleteIds = ids },
                     onShowExportFormat = { exportFormatDoc = it },
                     onOpenPlugins = { showPlugins = true },
+                    onOpenDaily = { onNavigate("daily") },
                 )
             }
         }
@@ -955,6 +957,7 @@ private fun HomeSidebar(
         Modifier.navigationBarsPadding()
     }
     val sidebarScroll = rememberScrollState()
+    val sidebarDocs = documents.filter { it.kind != DocKind.EPUB }
     Column(
         modifier = modifier
             .background(Brush.verticalGradient(listOf(colors.sidebarTop, colors.sidebarBottom)))
@@ -987,14 +990,6 @@ private fun HomeSidebar(
                 vm.openFolderInHome(null)
                 vm.selectTab("documents")
                 onCloseDrawer()
-            },
-        )
-        SidebarNavRow(
-            icon = R.drawable.ic_qn_ai,
-            label = "每日",
-            onClick = {
-                onCloseDrawer()
-                onNavigate("daily")
             },
         )
         SidebarNavRow(
@@ -1080,7 +1075,7 @@ private fun HomeSidebar(
             SidebarFolderBranch(
                 vm = vm,
                 folders = folders,
-                documents = documents,
+                documents = sidebarDocs,
                 parentId = null,
                 depth = 0,
                 onRequestOpenDoc = onRequestOpenDoc,
@@ -1089,7 +1084,7 @@ private fun HomeSidebar(
                 onShowFolderSheet = onShowFolderSheet,
                 onCloseDrawer = onCloseDrawer,
             )
-            val rootDocs = documents
+            val rootDocs = sidebarDocs
                 .filter { it.folderId == null && it.parentId == null }
                 .sortedWith(compareByDescending<DocumentEntity> { it.pinned }.thenBy { it.sortOrder }.thenBy { it.title.lowercase() })
             rootDocs.forEach { doc ->
@@ -1102,7 +1097,7 @@ private fun HomeSidebar(
                     onCloseDrawer = onCloseDrawer,
                 )
             }
-            if (folders.isEmpty() && documents.isEmpty()) {
+            if (folders.isEmpty() && sidebarDocs.isEmpty()) {
                 Text(
                     text = "还没有文档，点击 + 开始。",
                     style = MaterialTheme.typography.bodySmall,
@@ -1395,6 +1390,7 @@ private fun HomeMain(
     onRequestBatchDelete: (Set<String>) -> Unit,
     onShowExportFormat: (DocumentEntity) -> Unit,
     onOpenPlugins: () -> Unit,
+    onOpenDaily: () -> Unit,
 ) {
     val colors = useQuietColors()
     val context = LocalContext.current
@@ -1506,6 +1502,11 @@ private fun HomeMain(
                             QIconButton(R.drawable.ic_qn_search, "搜索", onClick = { onNavigate("search") })
                         }
                     }
+                    QTextButton(
+                        text = "每日",
+                        onClick = onOpenDaily,
+                        icon = R.drawable.ic_qn_calendar,
+                    )
                     QIconButton(R.drawable.ic_qn_plugins, "插件", onClick = onOpenPlugins)
                     Box {
                         QIconButton(R.drawable.ic_qn_plus, "新建", onClick = { createMenuOpen = true })

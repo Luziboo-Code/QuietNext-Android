@@ -701,11 +701,11 @@ class QuietRepository(
             }
     }
 
-    suspend fun resolveDuplicates(): Int = withContext(Dispatchers.IO) {
+    suspend fun resolveDuplicates(keep: DuplicateKeep = DuplicateKeep.OLDEST): Int = withContext(Dispatchers.IO) {
         val groups = detectDuplicates()
         val timestamp = now()
         val toTrash = groups.flatMap { group ->
-            group.docs.drop(1).map { it.copy(deletedAt = timestamp) }
+            DuplicatePolicy.removals(group.docs, keep).map { it.copy(deletedAt = timestamp) }
         }
         if (toTrash.isNotEmpty()) documentDao.upsertAll(toTrash)
         toTrash.size
